@@ -44,10 +44,12 @@ public struct PushMessagePayload: Equatable, Sendable {
         self.messageID = messageID
         self.conversationID = conversationID
         self.senderHandle = senderHandle
-        body = message["body"] as? String
+        let aps = userInfo["aps"] as? [String: Any]
+        let alert = aps?["alert"] as? [String: Any]
+        body = (message["body"] as? String) ?? (alert?["body"] as? String)
         sentAt = Date(timeIntervalSince1970: timestamp)
         self.sequence = sequence
-        soundName = message["sound_name"] as? String
+        soundName = (message["sound_name"] as? String) ?? (aps?["sound"] as? String)
         isTruncated = message["truncated"] as? Bool ?? false
     }
 

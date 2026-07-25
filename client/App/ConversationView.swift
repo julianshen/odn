@@ -69,6 +69,15 @@ private struct MessageBubble: View {
             Text(message.sentAt, style: .time)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            if message.state == .pending {
+                Label("Sending…", systemImage: "clock")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            } else if message.state == .failed {
+                Label("Not Delivered", systemImage: "exclamationmark.circle")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)

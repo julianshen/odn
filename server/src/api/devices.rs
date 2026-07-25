@@ -214,10 +214,10 @@ pub struct RegisterResponse {
 }
 
 /// `POST /v1/devices/register` — create/update the device↔token binding.
-/// Idempotent on `device_id` (same conflict-update shape as
-/// [`store::upsert_device_binding`](crate::store::upsert_device_binding))
-/// and returns the device's current `last_seen_seq` so the client can
-/// immediately trigger a catch-up sync (spec §5.1).
+/// Idempotent on `device_id`. Unlike the lower-level fixture/store helper,
+/// this validated API path updates `env` when a token rotates between APNs
+/// environments. It returns the device's current `last_seen_seq` so the
+/// client can immediately trigger a catch-up sync (spec §5.1).
 ///
 /// §11.1 checks, with ownership folded into the upsert so check-and-write
 /// is ONE atomic statement (a concurrent cross-user race resolves to
@@ -346,6 +346,7 @@ where
          VALUES (?, ?, ?, 'active', ?, ?, 0)
          ON CONFLICT(device_id) DO UPDATE SET
            apns_token = excluded.apns_token,
+           env = excluded.env,
            last_registered_at = excluded.last_registered_at,
            token_state = 'active'
          WHERE devices.user_id = excluded.user_id",

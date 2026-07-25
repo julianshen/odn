@@ -475,7 +475,13 @@ public final class MessageStore: @unchecked Sendable {
     }
 
     private func scalarText(_ sql: String, binds: [Bind] = []) throws -> String? {
-        try query(sql, binds: binds) { columnText($0, 0) }.first
+        let values: [String?] = try query(sql, binds: binds) { statement in
+            guard sqlite3_column_type(statement, 0) != SQLITE_NULL else {
+                return nil
+            }
+            return columnText(statement, 0)
+        }
+        return values.first ?? nil
     }
 
     private func scalarInt(_ sql: String, binds: [Bind] = []) throws -> Int64? {

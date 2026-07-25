@@ -29,6 +29,34 @@ struct PushPayloadTests {
         #expect(decoded.soundName == "alice.caf")
     }
 
+    @Test("Decodes the visible body from a server-shaped APNs alert")
+    func decodesServerAlertBody() throws {
+        let payload: [AnyHashable: Any] = [
+            "aps": [
+                "alert": [
+                    "title": "alice",
+                    "body": "hello from APNs",
+                ],
+                "sound": "default",
+                "mutable-content": 1,
+            ],
+            "m": [
+                "message_id": UUID().uuidString,
+                "conversation_id": UUID().uuidString,
+                "sender_handle": "alice",
+                "sent_at": 1_737_700_000,
+                "seq": 1,
+                "truncated": false,
+            ],
+        ]
+
+        let decoded = try PushMessagePayload(userInfo: payload)
+
+        #expect(decoded.body == "hello from APNs")
+        #expect(decoded.incoming().body == "hello from APNs")
+        #expect(decoded.soundName == "default")
+    }
+
     @Test("Malformed identifiers are rejected")
     func rejectsMalformedPayload() {
         #expect(throws: PushPayloadError.self) {

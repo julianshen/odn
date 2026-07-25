@@ -14,6 +14,7 @@
 //!     "conversation_id": "<uuid>",
 //!     "seq": 42,
 //!     "sender_handle": "<handle>",
+//!     "sent_at": 1710000000,
 //!     "truncated": false
 //!   }
 //! }
@@ -83,6 +84,9 @@ pub struct M {
     pub conversation_id: Uuid,
     pub seq: i64,
     pub sender_handle: String,
+    /// Sender-provided timestamp as Unix seconds, matching the client wire
+    /// parser and avoiding locale-dependent date formats in the APNs payload.
+    pub sent_at: i64,
     /// `true` when the alert body is only a preview (§8.2): the NSE must
     /// refetch the full body before finishing.
     pub truncated: bool,
@@ -118,6 +122,7 @@ pub fn build_payload(
             conversation_id: message.conversation_id,
             seq: delivery.seq,
             sender_handle: sender_handle.to_owned(),
+            sent_at: message.sent_at.unix_timestamp(),
             truncated: false,
         },
     };
@@ -228,6 +233,7 @@ mod tests {
         assert_eq!(payload.m.conversation_id, message.conversation_id);
         assert_eq!(payload.m.seq, 7);
         assert_eq!(payload.m.sender_handle, "alice");
+        assert_eq!(payload.m.sent_at, message.sent_at.unix_timestamp());
         // The sound override is honored (Task 15's hook).
         let payload = build_payload(
             &delivery,

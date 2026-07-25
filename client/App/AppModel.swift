@@ -15,6 +15,7 @@ final class AppModel {
 
     let store: MessageStore
     let credentials: CredentialStore
+    let pendingRevocation: CredentialStore
     let api: APIClient
     let syncEngine: SyncEngine
     let toneManager: ToneManager
@@ -23,6 +24,10 @@ final class AppModel {
         do {
             let store = try MessageStore(location: .file(ClientEnvironment.databaseURL()))
             let credentials = CredentialStore(
+                accessGroup: ClientEnvironment.keychainAccessGroup
+            )
+            let pendingRevocation = CredentialStore(
+                service: "com.example.MessageReplica.pending-revocation",
                 accessGroup: ClientEnvironment.keychainAccessGroup
             )
             guard
@@ -34,6 +39,7 @@ final class AppModel {
             let api = try APIClient(baseURL: baseURL)
             self.store = store
             self.credentials = credentials
+            self.pendingRevocation = pendingRevocation
             self.api = api
             syncEngine = SyncEngine(store: store, api: api)
             toneManager = try ToneManager(containerURL: ClientEnvironment.containerURL())
@@ -47,12 +53,18 @@ final class AppModel {
 
     func activate() async {
         await requestNotifications()
+        await retryPendingRevocation()
         let settings = await UNUserNotificationCenter.current().notificationSettings()
         if criticalSoundEnabled && settings.criticalAlertSetting != .enabled {
             criticalSoundEnabled = false
             try? credentials.set("false", for: .criticalSoundEnabled)
         }
-        await synchronize()
+        do {
+            _ = try await registerStoredDeviceIfPossible()
+            await synchronize()
+        } catch {
+            lastError = error.localizedDescription
+        }
     }
 
     func synchronize() async {
@@ -82,6 +94,7 @@ final class AppModel {
     func saveBearerToken(_ token: String) async {
         do {
             try credentials.set(token, for: .bearerToken)
+            _ = try await registerStoredDeviceIfPossible()
             await synchronize()
         } catch {
             lastError = error.localizedDescription
@@ -90,23 +103,20 @@ final class AppModel {
 
     func registerAPNsToken(_ data: Data) async {
         let tokenHex = data.map { String(format: "%02x", $0) }.joined()
-        guard let bearer = try? credentials.value(for: .bearerToken) else {
+        do {
+            // APNs can deliver the token before the user has configured a
+            // bearer token. Preserve it so saving credentials can complete
+            // registration without waiting for another delegate callback.
+            try credentials.set(tokenHex, for: .apnsToken)
+        } catch {
+            lastError = error.localizedDescription
+            return
+        }
+        guard (try? credentials.value(for: .bearerToken)) != nil else {
             return
         }
         do {
-            _ = try await api.register(
-                token: bearer,
-                deviceID: credentials.deviceID(),
-                apnsToken: tokenHex,
-                environment: {
-                    #if DEBUG
-                    .sandbox
-                    #else
-                    .production
-                    #endif
-                }()
-            )
-            try credentials.set(tokenHex, for: .apnsToken)
+            _ = try await registerStoredDeviceIfPossible()
             await synchronize()
         } catch {
             lastError = error.localizedDescription
@@ -190,25 +200,77 @@ final class AppModel {
     }
 
     func signOut() async {
-        do {
-            if let token = try credentials.value(for: .bearerToken) {
+        var remoteWarning: String?
+        if let token = try? credentials.value(for: .bearerToken),
+           let deviceID = try? credentials.deviceID() {
+            do {
                 try await api.unregister(
                     token: token,
-                    deviceID: credentials.deviceID()
+                    deviceID: deviceID
                 )
+                try? pendingRevocation.removeAll()
+            } catch {
+                try? pendingRevocation.set(token, for: .bearerToken)
+                try? pendingRevocation.set(deviceID.uuidString, for: .deviceID)
+                remoteWarning =
+                    "Signed out locally, but this device could not be revoked on the server."
             }
-            try credentials.removeAll()
-            try store.resetAccountData()
-            criticalSoundEnabled = false
-            refreshLocal()
-        } catch {
-            lastError = error.localizedDescription
         }
+
+        var localError: Error?
+        do {
+            try store.resetAccountData()
+        } catch {
+            localError = error
+        }
+        do {
+            try credentials.removeAll()
+        } catch {
+            localError = localError ?? error
+        }
+        UIApplication.shared.unregisterForRemoteNotifications()
+        criticalSoundEnabled = false
+        refreshLocal()
+        lastError = localError?.localizedDescription ?? remoteWarning
     }
 
     private func refreshLocal() {
         conversations = (try? store.conversations()) ?? []
         dataRevision &+= 1
+    }
+
+    private func registerStoredDeviceIfPossible() async throws -> Bool {
+        guard let bearer = try credentials.value(for: .bearerToken),
+              let apnsToken = try credentials.value(for: .apnsToken) else {
+            return false
+        }
+        _ = try await api.register(
+            token: bearer,
+            deviceID: credentials.deviceID(),
+            apnsToken: apnsToken,
+            environment: {
+                #if DEBUG
+                .sandbox
+                #else
+                .production
+                #endif
+            }()
+        )
+        return true
+    }
+
+    private func retryPendingRevocation() async {
+        guard
+            let token = try? pendingRevocation.value(for: .bearerToken),
+            let idValue = try? pendingRevocation.value(for: .deviceID),
+            let deviceID = UUID(uuidString: idValue)
+        else { return }
+        do {
+            try await api.unregister(token: token, deviceID: deviceID)
+            try pendingRevocation.removeAll()
+        } catch {
+            // Keep the isolated revocation credentials for a later activation.
+        }
     }
 
     private func requestNotifications() async {

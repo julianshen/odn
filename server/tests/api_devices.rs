@@ -330,6 +330,33 @@ async fn ac_3_2_reregistration_idempotent() {
     assert_eq!(last_seen_seq, 7, "seq state unchanged by re-registration");
 }
 
+#[tokio::test]
+async fn reregistration_persists_validated_environment_change() {
+    let srv = spawn_test_server().await;
+    let (_user_id, token) = issue_dev_token(srv.addr, "alice@example.com").await;
+    let device_id = Uuid::new_v4();
+
+    let initial = register_device(srv.addr, &token, device_id, "sandbox-token-a", "sandbox").await;
+    assert_eq!(initial.status(), reqwest::StatusCode::OK);
+
+    let rotated = register_device(
+        srv.addr,
+        &token,
+        device_id,
+        "production-token-a",
+        "production",
+    )
+    .await;
+    assert_eq!(rotated.status(), reqwest::StatusCode::OK);
+
+    let stored_env: String = sqlx::query_scalar("SELECT env FROM devices WHERE device_id = ?")
+        .bind(device_id)
+        .fetch_one(&srv.pool)
+        .await
+        .expect("fetch rotated environment");
+    assert_eq!(stored_env, "production");
+}
+
 /// Identical active re-registration skips the APNs validation probe, while
 /// a changed token still performs validation.
 #[tokio::test]

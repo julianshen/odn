@@ -22,16 +22,7 @@ final class NotificationService: UNNotificationServiceExtension {
 
         Task {
             let result = await NotificationProcessor.process(payload)
-            let soundName = result.soundName
-            if let soundName {
-                let name = UNNotificationSoundName(rawValue: soundName)
-                context.content.sound = result.isCritical
-                    ? .criticalSoundNamed(name, withAudioVolume: 1)
-                    : UNNotificationSound(named: name)
-            } else {
-                context.content.sound = .default
-            }
-            context.finish()
+            context.finish(applying: result)
         }
     }
 
@@ -55,11 +46,22 @@ private final class NotificationContext: @unchecked Sendable {
         self.handler = handler
     }
 
-    func finish() {
+    func finish(applying result: NotificationResult? = nil) {
         lock.lock()
         guard !finished else {
             lock.unlock()
             return
+        }
+        if let body = result?.body {
+            content.body = body
+        }
+        if let soundName = result?.soundName {
+            let name = UNNotificationSoundName(rawValue: soundName)
+            content.sound = result?.isCritical == true
+                ? .criticalSoundNamed(name, withAudioVolume: 1)
+                : UNNotificationSound(named: name)
+        } else if result != nil {
+            content.sound = .default
         }
         finished = true
         lock.unlock()
@@ -68,14 +70,15 @@ private final class NotificationContext: @unchecked Sendable {
 }
 
 private struct NotificationResult: Sendable {
+    let body: String?
     let soundName: String?
     let isCritical: Bool
 }
 
 private enum NotificationProcessor {
     static func process(_ payload: PushMessagePayload) async -> NotificationResult {
+        var resolvedBody = payload.body
         do {
-            var body = payload.body
             if payload.isTruncated,
                let token = try CredentialStore(
                    accessGroup: ClientEnvironment.keychainAccessGroup
@@ -85,22 +88,27 @@ private enum NotificationProcessor {
                ) as? String,
                let url = URL(string: value) {
                 let configuration = URLSessionConfiguration.ephemeral
+                configuration.tlsMinimumSupportedProtocolVersion = .TLSv13
                 configuration.timeoutIntervalForRequest = 5
                 configuration.timeoutIntervalForResource = 7
                 let api = try APIClient(
                     baseURL: url,
                     session: URLSession(configuration: configuration)
                 )
-                body = try await api.message(token: token, id: payload.messageID).body
+                resolvedBody = try await api.message(
+                    token: token,
+                    id: payload.messageID
+                ).body
             }
             let store = try MessageStore(location: .file(ClientEnvironment.databaseURL()))
-            try store.ingest(payload.incoming(body: body))
+            try store.ingest(payload.incoming(body: resolvedBody))
             let localTone = try store.tone(for: payload.conversationID)
             let credentials = CredentialStore(
                 accessGroup: ClientEnvironment.keychainAccessGroup
             )
             let critical = (try? credentials.value(for: .criticalSoundEnabled)) == "true"
             return NotificationResult(
+                body: resolvedBody,
                 soundName: localTone ?? payload.soundName,
                 isCritical: critical
             )
@@ -111,7 +119,11 @@ private enum NotificationProcessor {
             ) {
                 try? store.ingest(payload.incoming())
             }
-            return NotificationResult(soundName: nil, isCritical: false)
+            return NotificationResult(
+                body: resolvedBody,
+                soundName: nil,
+                isCritical: false
+            )
         }
     }
 }

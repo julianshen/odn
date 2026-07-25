@@ -97,6 +97,10 @@ struct MessageStoreTests {
         try store.setTone("custom.caf", for: conversationID)
 
         #expect(try store.tone(for: conversationID) == "custom.caf")
+
+        try store.setTone(nil, for: conversationID)
+
+        #expect(try store.tone(for: conversationID) == nil)
     }
 
     @Test("Opening a conversation marks its messages read and clears unread count")
