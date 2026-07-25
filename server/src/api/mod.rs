@@ -8,6 +8,7 @@
 //! [`ApiError`] instead of axum's plain-text default.
 
 pub mod auth;
+pub mod conversations;
 pub mod devices;
 pub mod messages;
 pub mod sync;
@@ -81,6 +82,10 @@ impl AppState {
 /// token route), with `state` attached.
 pub fn router(state: AppState) -> Router {
     let mut router = Router::new()
+        .route(
+            "/v1/conversations",
+            post(conversations::create).get(conversations::list),
+        )
         .route("/v1/devices/register", post(devices::register))
         .route("/v1/devices/ack", post(devices::ack))
         .route("/v1/devices/unregister", post(devices::unregister))
@@ -158,6 +163,16 @@ impl ApiError {
         Self {
             status: StatusCode::BAD_REQUEST,
             error: "env_mismatch",
+            detail: detail.into(),
+        }
+    }
+
+    /// `400 {error:"unknown_handle"}` — a requested conversation member
+    /// does not exist.
+    pub fn unknown_handle(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: "unknown_handle",
             detail: detail.into(),
         }
     }
