@@ -418,3 +418,41 @@ async fn non_member_sender_forbidden_nothing_persisted() {
         "no push attempted for a rejected send"
     );
 }
+
+#[tokio::test]
+async fn member_can_fetch_full_message_but_non_member_cannot() {
+    let srv = spawn_test_server().await;
+    let (alice, alice_token) = issue_dev_token(srv.addr, "alice@example.com").await;
+    let (_mallory, mallory_token) = issue_dev_token(srv.addr, "mallory@example.com").await;
+    let conversation_id = Uuid::new_v4();
+    create_conversation(&srv.pool, conversation_id, &[alice]).await;
+    let message_id = Uuid::new_v4();
+    let sent = send_message(
+        srv.addr,
+        &alice_token,
+        message_id,
+        conversation_id,
+        "full message body",
+    )
+    .await;
+    assert_eq!(sent.status(), reqwest::StatusCode::ACCEPTED);
+
+    let fetched = reqwest::Client::new()
+        .get(format!("http://{}/v1/messages/{message_id}", srv.addr))
+        .bearer_auth(&alice_token)
+        .send()
+        .await
+        .expect("GET message");
+    assert_eq!(fetched.status(), reqwest::StatusCode::OK);
+    let body: Value = fetched.json().await.expect("message response");
+    assert_eq!(body["message_id"], message_id.to_string());
+    assert_eq!(body["body"], "full message body");
+
+    let forbidden = reqwest::Client::new()
+        .get(format!("http://{}/v1/messages/{message_id}", srv.addr))
+        .bearer_auth(&mallory_token)
+        .send()
+        .await
+        .expect("GET message as non-member");
+    assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+}

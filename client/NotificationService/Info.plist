@@ -5,6 +5,7 @@
     <key>CFBundleDisplayName</key><string>Message Notification Service</string>
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
+    <key>MessageServerURL</key><string>https://messages.example.com</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key><string>com.apple.usernotifications.service</string>

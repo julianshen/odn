@@ -1,7 +1,10 @@
 //! Message send endpoint (spec §6 send flow, §11 API shape, §11.1
 //! idempotency + per-call membership check).
 
-use axum::{extract::State, http::StatusCode};
+use axum::{
+    extract::{Path, State},
+    http::StatusCode,
+};
 use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -29,6 +32,48 @@ pub struct SendMessageRequest {
 pub struct SendMessageResponse {
     #[serde(with = "time::serde::rfc3339")]
     pub received_at: OffsetDateTime,
+}
+
+#[derive(Debug, Serialize)]
+pub struct GetMessageResponse {
+    pub message_id: Uuid,
+    pub conversation_id: Uuid,
+    pub body: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub sent_at: OffsetDateTime,
+    #[serde(with = "time::serde::rfc3339")]
+    pub received_at: OffsetDateTime,
+}
+
+/// `GET /v1/messages/{message_id}` — fetch the canonical full body for an
+/// NSE payload that was truncated to fit APNs' 4 KB limit. Access is scoped
+/// to conversation membership; unknown and inaccessible ids deliberately
+/// share the same forbidden response so message existence is not disclosed.
+pub async fn get(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Path(message_id): Path<Uuid>,
+) -> Result<Json<GetMessageResponse>, ApiError> {
+    let row: Option<(Uuid, Uuid, String, OffsetDateTime, OffsetDateTime)> = sqlx::query_as(
+        "SELECT m.message_id, m.conversation_id, m.body, m.sent_at, m.received_at
+         FROM messages m
+         JOIN conversation_members cm ON cm.conversation_id = m.conversation_id
+         WHERE m.message_id = ? AND cm.user_id = ?",
+    )
+    .bind(message_id)
+    .bind(user.0)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let (message_id, conversation_id, body, sent_at, received_at) =
+        row.ok_or_else(|| ApiError::forbidden("message is not accessible to this user"))?;
+    Ok(Json(GetMessageResponse {
+        message_id,
+        conversation_id,
+        body,
+        sent_at,
+        received_at,
+    }))
 }
 
 /// `POST /v1/messages` — accept a message, persist it with its per-device

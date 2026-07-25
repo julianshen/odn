@@ -65,6 +65,22 @@ public struct ConversationsEnvelope: Decodable, Sendable {
     public let conversations: [APIConversation]
 }
 
+public struct FullMessage: Decodable, Sendable {
+    public let messageID: UUID
+    public let conversationID: UUID
+    public let body: String
+    public let sentAt: Date
+    public let receivedAt: Date
+
+    enum CodingKeys: String, CodingKey {
+        case messageID = "message_id"
+        case conversationID = "conversation_id"
+        case body
+        case sentAt = "sent_at"
+        case receivedAt = "received_at"
+    }
+}
+
 public enum APIRequest {
     public static func sync(
         baseURL: URL,
@@ -234,6 +250,15 @@ public actor APIClient: MessagingAPI {
         )
         let envelope: ConversationsEnvelope = try await perform(request)
         return envelope.conversations
+    }
+
+    public func message(token: String, id: UUID) async throws -> FullMessage {
+        let request = APIRequest.authorized(
+            url: baseURL.appending(path: "v1/messages/\(id.uuidString)"),
+            method: "GET",
+            token: token
+        )
+        return try await perform(request)
     }
 
     public func createConversation(token: String, handles: [String]) async throws -> UUID {

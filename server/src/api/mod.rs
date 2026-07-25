@@ -89,6 +89,7 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices/ack", post(devices::ack))
         .route("/v1/devices/unregister", post(devices::unregister))
         .route("/v1/messages", post(messages::send))
+        .route("/v1/messages/{message_id}", get(messages::get))
         .route("/v1/sync", get(sync::sync));
     if state.dev_endpoints {
         // Dev-only bootstrap (see [`auth::dev_token`]): exists only when the
