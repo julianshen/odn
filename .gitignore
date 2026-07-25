@@ -17,6 +17,7 @@ DerivedData/
 # Secrets (never commit — SPEC.md Boundaries)
 .env
 
-# tGD tooling symlinks (tooling artifacts, not project code — CONTEXT.md §Structure)
+# tGD tooling artifacts
+.rpiv/
 .codegraph
 .understand-anything
