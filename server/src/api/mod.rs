@@ -9,6 +9,7 @@
 
 pub mod auth;
 pub mod devices;
+pub mod messages;
 
 use std::sync::Arc;
 
@@ -24,13 +25,17 @@ use serde_json::json;
 use sqlx::SqlitePool;
 
 use self::devices::TokenEnvValidator;
+use crate::apns::PushSender;
 
 /// Shared application state: the SQLite pool plus the pluggable APNs
-/// token/environment validator (real APNs lookup lands in Task 6).
+/// token/environment validator (real APNs lookup lands in Task 6) and the
+/// push sender behind the message send path (real APNs sender lands in
+/// Task 6).
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub env_validator: Arc<dyn TokenEnvValidator>,
+    pub push_sender: Arc<dyn PushSender>,
     /// Runtime gate for the dev-only bootstrap endpoints
     /// (`POST /v1/dev/token`): those routes are registered ONLY when this
     /// is true. Off by default in production (see `main.rs` —
@@ -42,11 +47,13 @@ impl AppState {
     pub fn new(
         pool: SqlitePool,
         env_validator: Arc<dyn TokenEnvValidator>,
+        push_sender: Arc<dyn PushSender>,
         dev_endpoints: bool,
     ) -> Self {
         Self {
             pool,
             env_validator,
+            push_sender,
             dev_endpoints,
         }
     }
@@ -58,7 +65,8 @@ pub fn router(state: AppState) -> Router {
     let mut router = Router::new()
         .route("/v1/devices/register", post(devices::register))
         .route("/v1/devices/ack", post(devices::ack))
-        .route("/v1/devices/unregister", post(devices::unregister));
+        .route("/v1/devices/unregister", post(devices::unregister))
+        .route("/v1/messages", post(messages::send));
     if state.dev_endpoints {
         // Dev-only bootstrap (see [`auth::dev_token`]): exists only when the
         // operator opted in — it must never ship beyond dev.

@@ -15,6 +15,7 @@ use imessage_server::{
         AppState,
         devices::{TokenEnvValidator, TokenEnvVerdict},
     },
+    apns::FakePushSender,
     build_app_with_state, build_pool,
     store::DeviceEnv,
 };
@@ -61,7 +62,12 @@ async fn spawn_test_server_with_dev_endpoints(dev_endpoints: bool) -> TestServer
     let dir = tempfile::tempdir().expect("tempdir");
     let url = format!("sqlite:{}", dir.path().join("test.db").display());
     let pool = build_pool(&url).await.expect("build_pool");
-    let state = AppState::new(pool.clone(), Arc::new(StubEnvValidator), dev_endpoints);
+    let state = AppState::new(
+        pool.clone(),
+        Arc::new(StubEnvValidator),
+        Arc::new(FakePushSender::default()),
+        dev_endpoints,
+    );
     let app = build_app_with_state(state);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

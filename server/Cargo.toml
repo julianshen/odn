@@ -17,7 +17,7 @@ sqlx = { version = "0.8.6", features = [
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
 uuid = { version = "1.24.0", features = ["v4", "serde"] }
-time = { version = "0.3.54", features = ["serde", "formatting"] }
+time = { version = "0.3.54", features = ["serde", "serde-well-known", "formatting"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 

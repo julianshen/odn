@@ -1,6 +1,9 @@
 use std::sync::Arc;
 
-use imessage_server::api::{AppState, devices::PlaceholderEnvValidator};
+use imessage_server::{
+    api::{AppState, devices::PlaceholderEnvValidator},
+    apns::FakePushSender,
+};
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[tokio::main]
@@ -26,9 +29,12 @@ async fn main() {
         );
     }
 
+    // The fake sender records pushes without contacting APNs; the real
+    // HTTP/2 sender replaces it in Task 6.
     let app = imessage_server::build_app_with_state(AppState::new(
         pool,
         Arc::new(PlaceholderEnvValidator),
+        Arc::new(FakePushSender::default()),
         dev_endpoints,
     ));
 

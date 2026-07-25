@@ -1,0 +1,205 @@
+//! Message send endpoint (spec §6 send flow, §11 API shape, §11.1
+//! idempotency + per-call membership check).
+
+use axum::{extract::State, http::StatusCode};
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{ApiError, AppState, Json, auth::AuthenticatedUser};
+use crate::apns::PushOutcome;
+use crate::store::{self, Delivery, Message, NewMessage, TokenState};
+
+/// Request body for [`send`] (spec §11 shape verbatim). `sent_at` is the
+/// CLIENT clock (RFC3339 on the wire, via `time::serde::rfc3339`); the
+/// authoritative `received_at` is stamped from the server clock at persist
+/// time (spec §4.1).
+#[derive(Debug, Deserialize)]
+pub struct SendMessageRequest {
+    pub message_id: Uuid,
+    pub conversation_id: Uuid,
+    pub body: String,
+    #[serde(with = "time::serde::rfc3339")]
+    pub sent_at: OffsetDateTime,
+}
+
+/// Response body for [`send`] (spec §11 shape verbatim).
+#[derive(Debug, Serialize)]
+pub struct SendMessageResponse {
+    #[serde(with = "time::serde::rfc3339")]
+    pub received_at: OffsetDateTime,
+}
+
+/// `POST /v1/messages` — accept a message, persist it with its per-device
+/// delivery rows, then fan pushes out to the active-token devices.
+///
+/// Ordering (spec §6 steps 3–4, AC-DEL-1): the
+/// [`store::insert_message_with_deliveries`] transaction is committed
+/// FIRST; only then is [`crate::apns::PushSender`] invoked, once per
+/// committed active-device delivery — the push path works from committed
+/// state, so a message is durable the instant the server acks `202`.
+///
+/// Membership (§11.1): the sender must be a `conversation_members` row for
+/// the conversation, else `403 {error:"forbidden"}` (a conversation that
+/// does not exist has no members, so it takes the same 403 path).
+///
+/// Fan-out set (spec §6 step 3): one `deliveries` row per device of EVERY
+/// conversation member — including the sender's own devices, because the
+/// §11 contract carries no sender `device_id`, so the sending device cannot
+/// be distinguished and excluded (that inclusion is also semantically right
+/// for the multi-device personal build: the sender's other devices receive
+/// their own sent messages, and the sending device itself dedups on
+/// `message_id`, spec §4.2). Rows are created for `stale`/`revoked` devices
+/// too (AC-4.3 / AC-REG-4: catch-up sync serves them later — a stale or
+/// re-registered device resumes with its `seq` stream intact); only
+/// `token_state='active'` devices receive a push.
+///
+/// Idempotency (AC-4.2 / AC-DEL-5): a `message_id` that is already
+/// persisted short-circuits to the original `received_at` — no new rows, no
+/// push. The check is a read-only pre-check so the write transaction's
+/// first statement stays the write itself (the Task 3 register hardening:
+/// no SHARED→EXCLUSIVE lock upgrade under a contender). Caveat: two
+/// genuinely concurrent FIRST sends of the same `message_id` can both pass
+/// the pre-check and push twice — rows still dedup via the store's
+/// `INSERT OR IGNORE`, and a duplicated push is harmless because the client
+/// dedups on `message_id` (spec §4.2, AC-DEL-3); correctness never depends
+/// on a push arriving exactly once.
+///
+/// Push outcomes update `deliveries.apns_status`
+/// (`'delivered'`/`'failed'`/`'unregistered'`); a failure NEVER deletes the
+/// delivery row (AC-DEL-2 relies on it). Marking the device itself `stale`
+/// on `Unregistered` is Task 6's reaper, deliberately not done here.
+pub async fn send(
+    State(state): State<AppState>,
+    user: AuthenticatedUser,
+    Json(body): Json<SendMessageRequest>,
+) -> Result<(StatusCode, Json<SendMessageResponse>), ApiError> {
+    // §11.1 membership check (read-only).
+    let is_member: Option<i64> = sqlx::query_scalar(
+        "SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?",
+    )
+    .bind(body.conversation_id)
+    .bind(user.0)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    if is_member.is_none() {
+        return Err(ApiError::forbidden(
+            "sender is not a member of the conversation",
+        ));
+    }
+
+    // Idempotent retry short-circuit (AC-4.2): the original received_at is
+    // returned with no new rows and no push.
+    let existing: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT received_at FROM messages WHERE message_id = ?")
+            .bind(body.message_id)
+            .fetch_optional(&state.pool)
+            .await
+            .map_err(ApiError::internal)?;
+    if let Some(received_at) = existing {
+        return Ok((
+            StatusCode::ACCEPTED,
+            Json(SendMessageResponse { received_at }),
+        ));
+    }
+
+    // Fan-out target set: every device of every conversation member, any
+    // token_state (see the fn docs for why the sender's own devices are
+    // included and why non-active devices still get rows).
+    let device_ids: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT d.device_id FROM devices d
+         JOIN conversation_members cm ON cm.user_id = d.user_id
+         WHERE cm.conversation_id = ?",
+    )
+    .bind(body.conversation_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    // PERSIST FIRST (§4.1 invariant): the message row and its delivery rows
+    // commit atomically before any push is attempted.
+    let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+    let received_at = store::insert_message_with_deliveries(
+        &mut tx,
+        &NewMessage {
+            message_id: body.message_id,
+            conversation_id: body.conversation_id,
+            sender_user_id: user.0,
+            body: body.body.clone(),
+            sent_at: body.sent_at,
+        },
+        &device_ids,
+    )
+    .await
+    .map_err(ApiError::internal)?;
+    tx.commit().await.map_err(ApiError::internal)?;
+
+    // THEN push (§6 step 4): read the committed delivery rows back (joined
+    // with the device token state) so the push path provably works from
+    // persisted state, and push only the active-token ones.
+    let committed: Vec<(Uuid, i64, TokenState)> = sqlx::query_as(
+        "SELECT d.recipient_device_id, d.seq, dev.token_state
+         FROM deliveries d
+         JOIN devices dev ON dev.device_id = d.recipient_device_id
+         WHERE d.message_id = ?",
+    )
+    .bind(body.message_id)
+    .fetch_all(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+
+    let message = Message {
+        message_id: body.message_id,
+        conversation_id: body.conversation_id,
+        sender_user_id: user.0,
+        body: body.body,
+        sent_at: body.sent_at,
+        received_at,
+    };
+
+    for (device_id, seq, token_state) in committed {
+        if token_state != TokenState::Active {
+            // Stale/revoked: the row waits for catch-up sync (AC-4.3).
+            continue;
+        }
+        let delivery = Delivery {
+            message_id: body.message_id,
+            recipient_device_id: device_id,
+            seq,
+            apns_status: None,
+            delivered_at: None,
+            read_at: None,
+        };
+        let outcome = state.push_sender.send(&delivery, &message).await;
+        let status = match &outcome {
+            PushOutcome::Delivered => "delivered",
+            PushOutcome::TemporaryFailure(detail) => {
+                tracing::warn!(
+                    %device_id,
+                    message_id = %body.message_id,
+                    %detail,
+                    "push failed temporarily; delivery row retained for catch-up"
+                );
+                "failed"
+            }
+            PushOutcome::Unregistered => "unregistered",
+        };
+        // Record the outcome — never delete the row on failure (AC-DEL-2).
+        sqlx::query(
+            "UPDATE deliveries SET apns_status = ?
+             WHERE message_id = ? AND recipient_device_id = ?",
+        )
+        .bind(status)
+        .bind(body.message_id)
+        .bind(device_id)
+        .execute(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+    }
+
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(SendMessageResponse { received_at }),
+    ))
+}

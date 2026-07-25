@@ -11,6 +11,7 @@ use sqlx::SqlitePool;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 
 pub mod api;
+pub mod apns;
 pub mod store;
 
 /// Health check: `GET /healthz` → `200 OK` with `{"status":"ok"}`.
