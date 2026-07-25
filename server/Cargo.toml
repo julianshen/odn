@@ -10,6 +10,7 @@ sqlx = { version = "0.8.6", features = [
     "runtime-tokio",
     "sqlite",
     "macros",
+    "migrate",
     "uuid",
     "time",
 ] }
@@ -22,3 +23,4 @@ tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
 
 [dev-dependencies]
 reqwest = { version = "0.13.4", features = ["json"] }
+tempfile = "3.27.0"
