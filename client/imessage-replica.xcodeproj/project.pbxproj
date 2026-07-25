@@ -9,6 +9,7 @@
 /* Begin PBXBuildFile section */
 		150DE2C56DE909A2FFBA2EF4 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = 7F79C58F912AA10913DE8759 /* GRDB */; };
 		160037DD1E653E18F071ECA5 /* MessageStore.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1975CCC98DF6BD82A6C15BDD /* MessageStore.swift */; };
+		258FDEB9ADE89CAA75DC6A4B /* DatabaseProtectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 45865405A9A44DC7C10EC0D7 /* DatabaseProtectionTests.swift */; };
 		25F0771D34AADA60E4483F3E /* NotificationServiceExtension.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = 57A78EAE67741E1B04628DFD /* NotificationServiceExtension.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		38CC6C5E83D1A7B0B1A098FA /* Schema.swift in Sources */ = {isa = PBXBuildFile; fileRef = E06DBA10B393CCEBFCBCC000 /* Schema.swift */; };
 		5047EE30D20075D563963607 /* App.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5CE1F8B18043F425B9AACC56 /* App.swift */; };
@@ -16,8 +17,12 @@
 		6453029880131629C907E23F /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = DA4F5C7BB26945FA56ABE5DB /* GRDB */; };
 		6AF2BA0FC4259D59770A6FEA /* NotificationService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0746028F0C53A42E05E69D8F /* NotificationService.swift */; };
 		6EAD202E0AF83868710439D5 /* Shared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9D35AFEDEE1CCBC4E32831B2 /* Shared.framework */; };
+		6F5BD164C95347FD963F420F /* Schema.swift in Sources */ = {isa = PBXBuildFile; fileRef = E06DBA10B393CCEBFCBCC000 /* Schema.swift */; };
 		C685088560631F40B720057A /* Database.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00300ED3340518F6287DBCDA /* Database.swift */; };
+		C9C9C449111B10AFE06C3503 /* GRDB in Frameworks */ = {isa = PBXBuildFile; productRef = F87583D35C1CEE6C24F6503D /* GRDB */; };
 		D233EA587EC6506FB80C5D20 /* Shared.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 9D35AFEDEE1CCBC4E32831B2 /* Shared.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
+		E5D7A7FFB374EF343D2240D9 /* Database.swift in Sources */ = {isa = PBXBuildFile; fileRef = 00300ED3340518F6287DBCDA /* Database.swift */; };
+		E97372BCB337A51ED8438450 /* DatabaseTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F14C662B47A4AEA629CB716C /* DatabaseTests.swift */; };
 		EE0C995073E27C22D71A9AED /* Shared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9D35AFEDEE1CCBC4E32831B2 /* Shared.framework */; };
 		F9C83B7F2C76E324C97D52BA /* Shared.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 9D35AFEDEE1CCBC4E32831B2 /* Shared.framework */; };
 		FA46501E160CEBD6B9F5C50C /* Shared.framework in Embed Frameworks */ = {isa = PBXBuildFile; fileRef = 9D35AFEDEE1CCBC4E32831B2 /* Shared.framework */; settings = {ATTRIBUTES = (CodeSignOnCopy, RemoveHeadersOnCopy, ); }; };
@@ -94,16 +99,27 @@
 		00300ED3340518F6287DBCDA /* Database.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Database.swift; sourceTree = "<group>"; };
 		0746028F0C53A42E05E69D8F /* NotificationService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = NotificationService.swift; sourceTree = "<group>"; };
 		1975CCC98DF6BD82A6C15BDD /* MessageStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageStore.swift; sourceTree = "<group>"; };
+		1A87E05651416EDB355E8BCC /* StorageProtectionTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = StorageProtectionTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		24ABCE8C23ED3A0756E03C47 /* SharedTests.xctest */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.cfbundle; path = SharedTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		37779EE2080B1B57F2C985C2 /* MessageStoreTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MessageStoreTests.swift; sourceTree = "<group>"; };
 		388B4424C2E14F72909E4579 /* App.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = App.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		45865405A9A44DC7C10EC0D7 /* DatabaseProtectionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseProtectionTests.swift; sourceTree = "<group>"; };
 		57A78EAE67741E1B04628DFD /* NotificationServiceExtension.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = NotificationServiceExtension.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		5CE1F8B18043F425B9AACC56 /* App.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = App.swift; sourceTree = "<group>"; };
 		9D35AFEDEE1CCBC4E32831B2 /* Shared.framework */ = {isa = PBXFileReference; explicitFileType = wrapper.framework; includeInIndex = 0; path = Shared.framework; sourceTree = BUILT_PRODUCTS_DIR; };
 		E06DBA10B393CCEBFCBCC000 /* Schema.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Schema.swift; sourceTree = "<group>"; };
+		F14C662B47A4AEA629CB716C /* DatabaseTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DatabaseTests.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
+		3E7EB08075CB72580DCCEAD8 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C9C9C449111B10AFE06C3503 /* GRDB in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		44F0ADBEB084E6701E707239 /* Frameworks */ = {
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
@@ -150,6 +166,14 @@
 			path = Storage;
 			sourceTree = "<group>";
 		};
+		1A7F6AA7CD20D3229ADF652C /* StorageProtectionTests */ = {
+			isa = PBXGroup;
+			children = (
+				45865405A9A44DC7C10EC0D7 /* DatabaseProtectionTests.swift */,
+			);
+			path = StorageProtectionTests;
+			sourceTree = "<group>";
+		};
 		3851B985864BA77F474F128B = {
 			isa = PBXGroup;
 			children = (
@@ -157,6 +181,7 @@
 				5D851991C386B4080C8E0DE5 /* NotificationServiceExtension */,
 				CAFD48E84ABC6BC2BE759957 /* Shared */,
 				3E88928873B434A610C49807 /* SharedTests */,
+				1A7F6AA7CD20D3229ADF652C /* StorageProtectionTests */,
 				3A84264C51D8A9B7EDEAB1AA /* Products */,
 			);
 			sourceTree = "<group>";
@@ -168,6 +193,7 @@
 				57A78EAE67741E1B04628DFD /* NotificationServiceExtension.appex */,
 				9D35AFEDEE1CCBC4E32831B2 /* Shared.framework */,
 				24ABCE8C23ED3A0756E03C47 /* SharedTests.xctest */,
+				1A87E05651416EDB355E8BCC /* StorageProtectionTests.xctest */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -175,6 +201,7 @@
 		3E88928873B434A610C49807 /* SharedTests */ = {
 			isa = PBXGroup;
 			children = (
+				F14C662B47A4AEA629CB716C /* DatabaseTests.swift */,
 				37779EE2080B1B57F2C985C2 /* MessageStoreTests.swift */,
 			);
 			path = SharedTests;
@@ -290,6 +317,25 @@
 			productReference = 24ABCE8C23ED3A0756E03C47 /* SharedTests.xctest */;
 			productType = "com.apple.product-type.bundle.unit-test";
 		};
+		49A7535F896278AE7B55B34A /* StorageProtectionTests */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 3FC8E2B744A89BA47A914B90 /* Build configuration list for PBXNativeTarget "StorageProtectionTests" */;
+			buildPhases = (
+				2827136D11CF33C14D17719D /* Sources */,
+				3E7EB08075CB72580DCCEAD8 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = StorageProtectionTests;
+			packageProductDependencies = (
+				F87583D35C1CEE6C24F6503D /* GRDB */,
+			);
+			productName = StorageProtectionTests;
+			productReference = 1A87E05651416EDB355E8BCC /* StorageProtectionTests.xctest */;
+			productType = "com.apple.product-type.bundle.unit-test";
+		};
 		7E9533F4922D671ACC464B8C /* App */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 15EC561A87DFE5E5D4ED7CB5 /* Build configuration list for PBXNativeTarget "App" */;
@@ -344,6 +390,7 @@
 				1541FEC50E4CB4E1701E0FB6 /* NotificationServiceExtension */,
 				241A5AF2DB1E2AF5D9FE24B3 /* Shared */,
 				3300A53947FBE03EF36C3B7B /* SharedTests */,
+				49A7535F896278AE7B55B34A /* StorageProtectionTests */,
 			);
 		};
 /* End PBXProject section */
@@ -359,6 +406,16 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		2827136D11CF33C14D17719D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				E5D7A7FFB374EF343D2240D9 /* Database.swift in Sources */,
+				258FDEB9ADE89CAA75DC6A4B /* DatabaseProtectionTests.swift in Sources */,
+				6F5BD164C95347FD963F420F /* Schema.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 		557B2422166BFE02E21892FF /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
@@ -371,6 +428,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E97372BCB337A51ED8438450 /* DatabaseTests.swift in Sources */,
 				5ED101686941EBED6E3A2DCF /* MessageStoreTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
@@ -488,7 +546,6 @@
 				MTL_FAST_MATH = YES;
 				ONLY_ACTIVE_ARCH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				SDKROOT = iphoneos;
 				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
 				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
 				SWIFT_STRICT_CONCURRENCY = complete;
@@ -570,6 +627,24 @@
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
+		};
+		5312D8F548F33709F627BE76 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.example.imessage-replica.StorageProtectionTests";
+				SDKROOT = macosx;
+				TEST_HOST = "";
+			};
+			name = Release;
 		};
 		5980854C93009141F5BF3372 /* Release */ = {
 			isa = XCBuildConfiguration;
@@ -655,13 +730,30 @@
 				MTL_ENABLE_DEBUG_INFO = NO;
 				MTL_FAST_MATH = YES;
 				PRODUCT_NAME = "$(TARGET_NAME)";
-				SDKROOT = iphoneos;
 				SWIFT_COMPILATION_MODE = wholemodule;
 				SWIFT_OPTIMIZATION_LEVEL = "-O";
 				SWIFT_STRICT_CONCURRENCY = complete;
 				SWIFT_VERSION = 6.0;
 			};
 			name = Release;
+		};
+		CAC0DD6146B23049714B17F7 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				BUNDLE_LOADER = "$(TEST_HOST)";
+				COMBINE_HIDPI_IMAGES = YES;
+				GENERATE_INFOPLIST_FILE = YES;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/../Frameworks",
+					"@loader_path/../Frameworks",
+				);
+				MACOSX_DEPLOYMENT_TARGET = 13.0;
+				PRODUCT_BUNDLE_IDENTIFIER = "com.example.imessage-replica.StorageProtectionTests";
+				SDKROOT = macosx;
+				TEST_HOST = "";
+			};
+			name = Debug;
 		};
 		FCB271F309307BD3C2B5BC16 /* Debug */ = {
 			isa = XCBuildConfiguration;
@@ -697,6 +789,15 @@
 			buildConfigurations = (
 				06ED57E98070A0C4B95F553C /* Debug */,
 				20C15A504184714A46BB0684 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		3FC8E2B744A89BA47A914B90 /* Build configuration list for PBXNativeTarget "StorageProtectionTests" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				CAC0DD6146B23049714B17F7 /* Debug */,
+				5312D8F548F33709F627BE76 /* Release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = Debug;
@@ -748,6 +849,11 @@
 			productName = GRDB;
 		};
 		DA4F5C7BB26945FA56ABE5DB /* GRDB */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 61C1272A5518A393CF529DD4 /* XCRemoteSwiftPackageReference "GRDB.swift" */;
+			productName = GRDB;
+		};
+		F87583D35C1CEE6C24F6503D /* GRDB */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 61C1272A5518A393CF529DD4 /* XCRemoteSwiftPackageReference "GRDB.swift" */;
 			productName = GRDB;

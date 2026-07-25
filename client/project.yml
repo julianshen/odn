@@ -91,7 +91,35 @@ targets:
       - target: Shared
       - package: GRDB
         product: GRDB
+  StorageProtectionTests:
+    type: bundle.unit-test
+    platform: macOS
+    sources:
+      - path: Shared/Sources/Storage/Database.swift
+      - path: Shared/Sources/Storage/Schema.swift
+      - path: StorageProtectionTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.imessage-replica.StorageProtectionTests
+        GENERATE_INFOPLIST_FILE: YES
+        MACOSX_DEPLOYMENT_TARGET: "13.0"
+        TEST_HOST: ""
+    dependencies:
+      - package: GRDB
+        product: GRDB
 schemes:
+  App:
+    build:
+      targets:
+        App: all
+    run:
+      config: Debug
+  NotificationServiceExtension:
+    build:
+      targets:
+        NotificationServiceExtension: all
+    run:
+      config: Debug
   SharedTests:
     build:
       targets:
@@ -99,3 +127,10 @@ schemes:
     test:
       targets:
         - name: SharedTests
+  StorageProtectionTests:
+    build:
+      targets:
+        StorageProtectionTests: test
+    test:
+      targets:
+        - name: StorageProtectionTests

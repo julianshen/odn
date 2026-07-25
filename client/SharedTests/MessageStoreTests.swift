@@ -3,6 +3,23 @@ import GRDB
 import Shared
 import XCTest
 
+private final class ErrorBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var storedError: Error?
+
+    func store(_ error: Error) {
+        lock.lock()
+        storedError = error
+        lock.unlock()
+    }
+
+    var value: Error? {
+        lock.lock()
+        defer { lock.unlock() }
+        return storedError
+    }
+}
+
 final class MessageStoreTests: XCTestCase {
     func testAC_9_1_upsertDeduplicates() throws {
         let databaseURL = try temporaryDatabaseURL()
@@ -57,36 +74,64 @@ final class MessageStoreTests: XCTestCase {
         XCTAssertEqual(try store.highestContiguousSeq(), 3)
     }
 
-    func testAC_9_3_walConcurrentAccess() async throws {
+    func testAC_9_3_walConcurrentAccess() throws {
         let databaseURL = try temporaryDatabaseURL()
         defer { try? FileManager.default.removeItem(at: databaseURL) }
 
         let appPool = try DatabaseFactory.makeTestDatabase(at: databaseURL)
         let nsePool = try DatabaseFactory.makeTestDatabase(at: databaseURL)
-        let appStore = MessageStore(database: appPool)
-        let nseStore = MessageStore(database: nsePool)
-        let writeCount = 60
-
-        try await withThrowingTaskGroup(of: Void.self) { group in
-            for index in 0..<writeCount {
-                let concurrentMessage = message(
-                    messageID: "concurrent-\(index)",
-                    seq: Int64(index + 1))
-                group.addTask {
-                    let targetStore = index.isMultiple(of: 2) ? appStore : nseStore
-                    try targetStore.upsertMessage(concurrentMessage)
-                }
-                group.addTask {
-                    let targetStore = index.isMultiple(of: 2) ? nseStore : appStore
-                    _ = try targetStore.messageCount()
-                }
+        let readHeld = DispatchSemaphore(value: 0)
+        let releaseRead = DispatchSemaphore(value: 0)
+        let readCompleted = DispatchSemaphore(value: 0)
+        let writeFinished = expectation(description: "pool B write finishes")
+        let readError = ErrorBox()
+        let writeError = ErrorBox()
+        var readReleased = false
+        defer {
+            if !readReleased {
+                releaseRead.signal()
             }
-            try await group.waitForAll()
         }
 
-        XCTAssertEqual(try appStore.messageCount(), writeCount)
-        XCTAssertEqual(try nseStore.messageCount(), writeCount)
-        XCTAssertEqual(try appStore.journalMode(), "wal")
+        DispatchQueue.global().async {
+            do {
+                try appPool.read { db in
+                    _ = try Int.fetchOne(db, sql: "SELECT COUNT(*) FROM messages")
+                    readHeld.signal()
+                    releaseRead.wait()
+                }
+            } catch {
+                readError.store(error)
+            }
+            readCompleted.signal()
+        }
+
+        XCTAssertEqual(readHeld.wait(timeout: .now() + 5), .success)
+        DispatchQueue.global().async {
+            do {
+                try nsePool.write { db in
+                    try db.execute(
+                        sql: "INSERT OR IGNORE INTO conversations (conversation_id, title) VALUES (?, ?)",
+                        arguments: ["concurrent-conversation", "Conversation"])
+                }
+            } catch {
+                writeError.store(error)
+            }
+            writeFinished.fulfill()
+        }
+
+        wait(for: [writeFinished], timeout: 5)
+        XCTAssertNil(writeError.value)
+        XCTAssertEqual(
+            readCompleted.wait(timeout: .now()),
+            .timedOut,
+            "pool A must still hold its read transaction while pool B writes")
+
+        releaseRead.signal()
+        readReleased = true
+        XCTAssertEqual(readCompleted.wait(timeout: .now() + 5), .success)
+        XCTAssertNil(readError.value)
+        XCTAssertEqual(try MessageStore(database: appPool).journalMode(), "wal")
     }
 
     private func message(
