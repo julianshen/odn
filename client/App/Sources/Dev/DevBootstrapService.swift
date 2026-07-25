@@ -1,3 +1,4 @@
+#if DEBUG
 import Foundation
 import Shared
 
@@ -5,21 +6,20 @@ public struct DevTokenResponse: Decodable, Sendable {
     public let token: String
 }
 
+/// Debug-only bootstrap for local development. This entire service is absent
+/// from Release builds, including the /v1/dev/token endpoint string.
 public struct DevBootstrapService: Sendable {
     private let credentials: KeychainStore
     private let session: URLSession
-    private let allowLocalhostHTTP: Bool
 
     public init(
         credentials: KeychainStore,
-        session: URLSession? = nil,
-        allowLocalhostHTTP: Bool = false) {
+        session: URLSession? = nil) {
         self.credentials = credentials
-        self.allowLocalhostHTTP = allowLocalhostHTTP
         if let session {
             self.session = session
         } else {
-            self.session = URLSession(configuration: Self.ephemeralSessionConfiguration())
+            self.session = Self.makeEphemeralSession()
         }
     }
 
@@ -30,14 +30,14 @@ public struct DevBootstrapService: Sendable {
         return configuration
     }
 
-    static func makeEphemeralSession() -> URLSession {
+    private static func makeEphemeralSession() -> URLSession {
         URLSession(configuration: ephemeralSessionConfiguration())
     }
 
-    /// Dev-only bootstrap for the minimal settings integration. The URL and
-    /// handle remain transient; only the returned bearer token is persisted.
+    /// The URL and handle remain transient; only the returned bearer token is
+    /// persisted.
     public func bootstrap(handle: String, serverURL: URL) async throws {
-        let baseURL = try Self.validatedServerURL(serverURL, allowLocalhostHTTP: allowLocalhostHTTP)
+        let baseURL = try Self.validatedServerURL(serverURL)
         let endpoint = baseURL.appendingPathComponent("v1/dev/token")
         var request = URLRequest(url: endpoint)
         request.httpMethod = "POST"
@@ -49,6 +49,9 @@ public struct DevBootstrapService: Sendable {
         do {
             (data, response) = try await session.data(for: request)
         } catch {
+            if error is CancellationError || Task.isCancelled {
+                throw CancellationError()
+            }
             throw RegistrationError.network
         }
         guard let httpResponse = response as? HTTPURLResponse else {
@@ -61,26 +64,31 @@ public struct DevBootstrapService: Sendable {
         do {
             token = try JSONDecoder().decode(DevTokenResponse.self, from: data)
         } catch {
-            throw RegistrationError.network
+            throw RegistrationError.malformedResponse
         }
         guard !token.token.isEmpty else {
-            throw RegistrationError.network
+            throw RegistrationError.malformedResponse
         }
         try credentials.setBearerToken(token.token)
     }
 
-    public static func validatedServerURL(_ url: URL, allowLocalhostHTTP: Bool) throws -> URL {
-        guard let scheme = url.scheme?.lowercased(), let host = url.host else {
+    public static func validatedServerURL(_ url: URL) throws -> URL {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.user == nil,
+              components.password == nil,
+              let scheme = components.scheme?.lowercased(),
+              let host = components.host,
+              !host.isEmpty else {
             throw RegistrationError.invalidURL
         }
         if scheme == "https" {
             return url
         }
         let localhostHosts = ["localhost", "127.0.0.1", "::1"]
-        guard scheme == "http", allowLocalhostHTTP,
-              localhostHosts.contains(host.lowercased()) else {
+        guard scheme == "http", localhostHosts.contains(host.lowercased()) else {
             throw RegistrationError.insecureURL
         }
         return url
     }
 }
+#endif

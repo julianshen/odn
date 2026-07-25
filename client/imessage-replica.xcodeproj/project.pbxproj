@@ -789,6 +789,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "com.example.imessage-replica";
 				SDKROOT = iphoneos;
+				SERVER_BASE_URL = "http://localhost:3000";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Debug;
@@ -827,6 +828,7 @@
 				);
 				PRODUCT_BUNDLE_IDENTIFIER = "com.example.imessage-replica";
 				SDKROOT = iphoneos;
+				SERVER_BASE_URL = "";
 				TARGETED_DEVICE_FAMILY = "1,2";
 			};
 			name = Release;

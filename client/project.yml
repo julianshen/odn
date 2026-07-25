@@ -27,6 +27,7 @@ targets:
       properties:
         CFBundleDisplayName: iMessage Replica
         SharedKeychainAccessGroup: $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain
+        ServerBaseURL: $(SERVER_BASE_URL)
         UILaunchScreen: {}
     entitlements:
       path: App/App.entitlements
@@ -40,8 +41,10 @@ targets:
       configs:
         Debug:
           APS_ENVIRONMENT: development
+          SERVER_BASE_URL: http://localhost:3000
         Release:
           APS_ENVIRONMENT: production
+          SERVER_BASE_URL: ""
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.imessage-replica
         INFOPLIST_KEY_SharedKeychainAccessGroup: $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain

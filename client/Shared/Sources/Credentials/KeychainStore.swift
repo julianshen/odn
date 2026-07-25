@@ -1,35 +1,36 @@
 import Foundation
 import Security
 
-public enum KeychainAccessibility: String, Sendable, Equatable {
-    case afterFirstUnlockThisDeviceOnly
+/// The small Security.framework seam used by KeychainStore. Tests can capture
+/// the complete dictionaries without requiring a signed device entitlement.
+public protocol SecItemAdapter: AnyObject {
+    func copyMatching(_ query: [String: Any]) -> (status: Int32, data: Data?)
+    func add(_ attributes: [String: Any]) -> Int32
+    func update(_ query: [String: Any], attributes: [String: Any]) -> Int32
+    func delete(_ query: [String: Any]) -> Int32
 }
 
-public struct KeychainItemAttributes: Sendable, Equatable {
-    public let service: String
-    public let account: String
-    public let accessGroup: String
-    public let accessibility: KeychainAccessibility
-    public let synchronizable: Bool
+/// Production adapter backed directly by Security.framework.
+public final class SecurityKeychainClient: SecItemAdapter, @unchecked Sendable {
+    public init() {}
 
-    public init(
-        service: String,
-        account: String,
-        accessGroup: String,
-        accessibility: KeychainAccessibility = .afterFirstUnlockThisDeviceOnly,
-        synchronizable: Bool = false) {
-        self.service = service
-        self.account = account
-        self.accessGroup = accessGroup
-        self.accessibility = accessibility
-        self.synchronizable = synchronizable
+    public func copyMatching(_ query: [String: Any]) -> (status: Int32, data: Data?) {
+        var result: CFTypeRef?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        return (status, result as? Data)
     }
-}
 
-public protocol KeychainClient: Sendable {
-    func read(attributes: KeychainItemAttributes) throws -> Data?
-    func write(_ data: Data, attributes: KeychainItemAttributes) throws
-    func delete(attributes: KeychainItemAttributes) throws
+    public func add(_ attributes: [String: Any]) -> Int32 {
+        SecItemAdd(attributes as CFDictionary, nil)
+    }
+
+    public func update(_ query: [String: Any], attributes: [String: Any]) -> Int32 {
+        SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
+    }
+
+    public func delete(_ query: [String: Any]) -> Int32 {
+        SecItemDelete(query as CFDictionary)
+    }
 }
 
 public enum KeychainError: Error, LocalizedError, Sendable, Equatable {
@@ -52,80 +53,6 @@ public enum KeychainError: Error, LocalizedError, Sendable, Equatable {
     }
 }
 
-/// Production Keychain adapter. Tests inject a deterministic KeychainClient;
-/// credential values never use UserDefaults or an App Group plist.
-public final class SecurityKeychainClient: KeychainClient, @unchecked Sendable {
-    public init() {}
-
-    public func read(attributes: KeychainItemAttributes) throws -> Data? {
-        var query = baseQuery(attributes)
-        query[kSecReturnData as String] = true
-        query[kSecMatchLimit as String] = kSecMatchLimitOne
-
-        var result: CFTypeRef?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        switch status {
-        case errSecSuccess:
-            guard let data = result as? Data else {
-                throw KeychainError.operationFailed("read", status)
-            }
-            return data
-        case errSecItemNotFound:
-            return nil
-        default:
-            throw KeychainError.operationFailed("read", status)
-        }
-    }
-
-    public func write(_ data: Data, attributes: KeychainItemAttributes) throws {
-        var addQuery = baseQuery(attributes)
-        addQuery[kSecValueData as String] = data
-        addQuery[kSecAttrAccessible as String] = accessibilityValue(attributes.accessibility)
-
-        let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
-        if addStatus == errSecSuccess {
-            return
-        }
-        guard addStatus == errSecDuplicateItem else {
-            throw KeychainError.operationFailed("write", addStatus)
-        }
-
-        let query = baseQuery(attributes)
-        let update: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: accessibilityValue(attributes.accessibility)
-        ]
-        let updateStatus = SecItemUpdate(query as CFDictionary, update as CFDictionary)
-        guard updateStatus == errSecSuccess else {
-            throw KeychainError.operationFailed("update", updateStatus)
-        }
-    }
-
-    public func delete(attributes: KeychainItemAttributes) throws {
-        let status = SecItemDelete(baseQuery(attributes) as CFDictionary)
-        guard status == errSecSuccess || status == errSecItemNotFound else {
-            throw KeychainError.operationFailed("delete", status)
-        }
-    }
-
-    private func baseQuery(_ attributes: KeychainItemAttributes) -> [String: Any] {
-        [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: attributes.service,
-            kSecAttrAccount as String: attributes.account,
-            kSecAttrAccessGroup as String: attributes.accessGroup,
-            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
-        ]
-    }
-
-    private func accessibilityValue(_ accessibility: KeychainAccessibility) -> CFString {
-        switch accessibility {
-        case .afterFirstUnlockThisDeviceOnly:
-            return kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
-        }
-    }
-}
-
 public final class KeychainStore: @unchecked Sendable {
     public static let credentialsService = "com.example.imessage-replica.credentials"
 
@@ -135,15 +62,15 @@ public final class KeychainStore: @unchecked Sendable {
         case apnsToken = "apns_token"
     }
 
-    private let client: any KeychainClient
+    private let adapter: any SecItemAdapter
     private let service: String
     private let accessGroup: String
 
     public init(
-        client: any KeychainClient = SecurityKeychainClient(),
+        adapter: any SecItemAdapter = SecurityKeychainClient(),
         service: String = KeychainStore.credentialsService,
         accessGroup: String? = nil) {
-        self.client = client
+        self.adapter = adapter
         self.service = service
         self.accessGroup = accessGroup ??
             (Bundle.main.object(forInfoDictionaryKey: "SharedKeychainAccessGroup") as? String ?? "")
@@ -190,32 +117,72 @@ public final class KeychainStore: @unchecked Sendable {
     }
 
     private func readString(_ credential: Credential) throws -> String? {
-        let data = try client.read(attributes: attributes(for: credential))
-        guard let data else { return nil }
-        guard let value = String(data: data, encoding: .utf8) else {
-            throw KeychainError.invalidCredentialEncoding
+        let result = adapter.copyMatching(try baseQuery(for: credential, returningData: true))
+        switch result.status {
+        case errSecSuccess:
+            guard let data = result.data else {
+                throw KeychainError.operationFailed("read", result.status)
+            }
+            guard let value = String(data: data, encoding: .utf8) else {
+                throw KeychainError.invalidCredentialEncoding
+            }
+            return value
+        case errSecItemNotFound:
+            return nil
+        default:
+            throw KeychainError.operationFailed("read", result.status)
         }
-        return value
     }
 
     private func writeString(_ value: String, for credential: Credential) throws {
         guard let data = value.data(using: .utf8) else {
             throw KeychainError.invalidCredentialEncoding
         }
-        try client.write(data, attributes: attributes(for: credential))
+        let attributes = try baseQuery(for: credential, returningData: false)
+        var addAttributes = attributes
+        addAttributes[kSecValueData as String] = data
+        addAttributes[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+
+        let addStatus = adapter.add(addAttributes)
+        if addStatus == errSecSuccess {
+            return
+        }
+        guard addStatus == errSecDuplicateItem else {
+            throw KeychainError.operationFailed("write", addStatus)
+        }
+
+        let update: [String: Any] = [
+            kSecValueData as String: data,
+            kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
+        ]
+        let updateStatus = adapter.update(attributes, attributes: update)
+        guard updateStatus == errSecSuccess else {
+            throw KeychainError.operationFailed("update", updateStatus)
+        }
     }
 
     private func delete(_ credential: Credential) throws {
-        try client.delete(attributes: attributes(for: credential))
+        let status = adapter.delete(try baseQuery(for: credential, returningData: false))
+        guard status == errSecSuccess || status == errSecItemNotFound else {
+            throw KeychainError.operationFailed("delete", status)
+        }
     }
 
-    private func attributes(for credential: Credential) throws -> KeychainItemAttributes {
+    private func baseQuery(for credential: Credential, returningData: Bool) throws -> [String: Any] {
         guard !accessGroup.isEmpty, !accessGroup.contains("$(") else {
             throw KeychainError.missingAccessGroup
         }
-        return KeychainItemAttributes(
-            service: service,
-            account: credential.rawValue,
-            accessGroup: accessGroup)
+        var query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: credential.rawValue,
+            kSecAttrAccessGroup as String: accessGroup,
+            kSecAttrSynchronizable as String: kCFBooleanFalse as Any
+        ]
+        if returningData {
+            query[kSecReturnData as String] = true
+            query[kSecMatchLimit as String] = kSecMatchLimitOne
+        }
+        return query
     }
 }
