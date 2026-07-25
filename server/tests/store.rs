@@ -292,7 +292,7 @@ async fn deliveries_since_returns_ascending_after_high_watermark() {
         .expect("deliveries_since");
     let got: Vec<(i64, &str)> = rows
         .iter()
-        .map(|(delivery, message)| (delivery.seq, message.body.as_str()))
+        .map(|row| (row.delivery.seq, row.message.body.as_str()))
         .collect();
     assert_eq!(got, vec![(2, "m2"), (3, "m3")], "ascending seq > since_seq");
 
@@ -301,8 +301,8 @@ async fn deliveries_since_returns_ascending_after_high_watermark() {
         .await
         .expect("deliveries_since with limit");
     assert_eq!(rows.len(), 2, "limit caps rows");
-    assert_eq!(rows[0].0.seq, 1);
-    assert_eq!(rows[1].0.seq, 2);
+    assert_eq!(rows[0].delivery.seq, 1);
+    assert_eq!(rows[1].delivery.seq, 2);
 }
 
 /// Task 2 review follow-up — §4.1 invariant, failure half: when any delivery

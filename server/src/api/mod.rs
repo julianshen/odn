@@ -10,6 +10,7 @@
 pub mod auth;
 pub mod devices;
 pub mod messages;
+pub mod sync;
 
 use std::sync::Arc;
 
@@ -18,7 +19,7 @@ use axum::{
     extract::{FromRequest, Request, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
-    routing::post,
+    routing::{get, post},
 };
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
@@ -83,7 +84,8 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/devices/register", post(devices::register))
         .route("/v1/devices/ack", post(devices::ack))
         .route("/v1/devices/unregister", post(devices::unregister))
-        .route("/v1/messages", post(messages::send));
+        .route("/v1/messages", post(messages::send))
+        .route("/v1/sync", get(sync::sync));
     if state.dev_endpoints {
         // Dev-only bootstrap (see [`auth::dev_token`]): exists only when the
         // operator opted in — it must never ship beyond dev.

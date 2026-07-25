@@ -85,6 +85,15 @@ pub struct Delivery {
     pub read_at: Option<OffsetDateTime>,
 }
 
+/// A delivery joined to its canonical message and sender handle for the
+/// catch-up sync response (spec §11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeliveryMessage {
+    pub delivery: Delivery,
+    pub message: Message,
+    pub sender_handle: String,
+}
+
 /// THE §4.1 invariant, as a single SQL transaction (the caller commits):
 ///
 /// 1. Insert the `messages` row, stamping `received_at` from the server
@@ -229,7 +238,8 @@ where
 
 /// Catch-up sync query (spec §4.3): deliveries for `device_id` with
 /// `seq > since_seq`, ascending by `seq`, capped at `limit` rows, each joined
-/// with its canonical message. Read-only: takes any executor.
+/// with its canonical message and sender handle. Read-only: takes any
+/// executor.
 ///
 /// `limit` must be > 0 (`LIMIT 0` would silently return no rows; a negative
 /// limit disables the cap in SQLite).
@@ -238,7 +248,7 @@ pub async fn deliveries_since<'e, E>(
     device_id: Uuid,
     since_seq: i64,
     limit: i64,
-) -> Result<Vec<(Delivery, Message)>, sqlx::Error>
+) -> Result<Vec<DeliveryMessage>, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = Sqlite>,
 {
@@ -246,8 +256,8 @@ where
 
     debug_assert!(limit > 0, "deliveries_since: limit must be > 0");
 
-    // Column aliases disambiguate the duplicated message_id so each side of
-    // the (Delivery, Message) pair maps cleanly.
+    // Column aliases disambiguate the duplicated message_id so each mapped
+    // delivery/message field stays unambiguous.
     let rows = sqlx::query(
         "SELECT d.message_id AS d_message_id,
                 d.recipient_device_id,
@@ -260,9 +270,11 @@ where
                 m.sender_user_id,
                 m.body,
                 m.sent_at,
-                m.received_at
+                m.received_at,
+                sender.handle AS sender_handle
          FROM deliveries d
          JOIN messages m ON m.message_id = d.message_id
+         JOIN users sender ON sender.user_id = m.sender_user_id
          WHERE d.recipient_device_id = ? AND d.seq > ?
          ORDER BY d.seq ASC
          LIMIT ?",
@@ -275,8 +287,8 @@ where
 
     rows.iter()
         .map(|row| {
-            Ok((
-                Delivery {
+            Ok(DeliveryMessage {
+                delivery: Delivery {
                     message_id: row.try_get("d_message_id")?,
                     recipient_device_id: row.try_get("recipient_device_id")?,
                     seq: row.try_get("seq")?,
@@ -284,7 +296,7 @@ where
                     delivered_at: row.try_get("delivered_at")?,
                     read_at: row.try_get("read_at")?,
                 },
-                Message {
+                message: Message {
                     message_id: row.try_get("m_message_id")?,
                     conversation_id: row.try_get("conversation_id")?,
                     sender_user_id: row.try_get("sender_user_id")?,
@@ -292,7 +304,8 @@ where
                     sent_at: row.try_get("sent_at")?,
                     received_at: row.try_get("received_at")?,
                 },
-            ))
+                sender_handle: row.try_get("sender_handle")?,
+            })
         })
         .collect()
 }
