@@ -304,3 +304,41 @@ async fn deliveries_since_returns_ascending_after_high_watermark() {
     assert_eq!(rows[0].0.seq, 1);
     assert_eq!(rows[1].0.seq, 2);
 }
+
+/// Task 2 review follow-up — §4.1 invariant, failure half: when any delivery
+/// insert fails (here: an UNREGISTERED recipient_device_id violates the FK),
+/// the function returns Err and the caller drops the transaction, so no
+/// orphaned `messages` row survives — message and delivery rows commit
+/// together or not at all.
+#[tokio::test]
+async fn store_atomicity_failure_rolls_back() {
+    let (pool, _dir) = temp_pool().await;
+
+    let user = Uuid::new_v4();
+    insert_user(&pool, user, "alice@example.com").await;
+    let conversation = Uuid::new_v4();
+    insert_conversation(&pool, conversation).await;
+    // Deliberately NO device registered: this recipient violates the
+    // deliveries.recipient_device_id REFERENCES devices(device_id) FK.
+    let unregistered_device = Uuid::new_v4();
+
+    let msg = new_message(conversation, user, "doomed");
+    let mut tx = pool.begin().await.expect("begin tx");
+    let result = store::insert_message_with_deliveries(&mut tx, &msg, &[unregistered_device]).await;
+    assert!(
+        result.is_err(),
+        "FK violation on unregistered recipient device"
+    );
+    drop(tx); // caller rolls back on Err
+
+    assert_eq!(
+        row_count(&pool, "messages").await,
+        0,
+        "no orphaned messages row after rollback"
+    );
+    assert_eq!(
+        row_count(&pool, "deliveries").await,
+        0,
+        "no deliveries row after rollback"
+    );
+}

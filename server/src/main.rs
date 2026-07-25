@@ -1,3 +1,6 @@
+use std::sync::Arc;
+
+use imessage_server::api::{AppState, devices::PlaceholderEnvValidator};
 use tracing_subscriber::{EnvFilter, fmt};
 
 #[tokio::main]
@@ -8,13 +11,15 @@ async fn main() {
         )
         .init();
 
-    // Database pool (Task 2); wired into the router's state in Task 3.
-    let _pool = imessage_server::build_pool("sqlite:./data.db")
+    let pool = imessage_server::build_pool("sqlite:./data.db")
         .await
         .expect("build sqlite pool (sqlite:./data.db)");
     tracing::info!("database ready (sqlite:./data.db)");
 
-    let app = imessage_server::build_app();
+    let app = imessage_server::build_app_with_state(AppState::new(
+        pool,
+        Arc::new(PlaceholderEnvValidator),
+    ));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
         .await

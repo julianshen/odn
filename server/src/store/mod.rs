@@ -95,8 +95,11 @@ pub struct Delivery {
 ///    transaction, so SQLite's single-writer lock makes it race-free on a
 ///    single node — and insert the `deliveries` row.
 ///
-/// It is impossible to create a message without its delivery rows through
-/// this API: both happen or neither does.
+/// Atomicity contract: the caller commits the transaction only when this
+/// function returns `Ok` — on `Err` the caller drops/rolls back the
+/// transaction, so the message row and its delivery rows are committed
+/// together or not at all (pinned by `store_atomicity_failure_rolls_back`
+/// in tests/store.rs).
 pub async fn insert_message_with_deliveries(
     tx: &mut Transaction<'_, Sqlite>,
     message: &NewMessage,
@@ -198,6 +201,9 @@ pub async fn upsert_device_binding(
 /// Catch-up sync query (spec §4.3): deliveries for `device_id` with
 /// `seq > since_seq`, ascending by `seq`, capped at `limit` rows, each joined
 /// with its canonical message. Read-only: takes any executor.
+///
+/// `limit` must be > 0 (`LIMIT 0` would silently return no rows; a negative
+/// limit disables the cap in SQLite).
 pub async fn deliveries_since<'e, E>(
     executor: E,
     device_id: Uuid,
@@ -208,6 +214,8 @@ where
     E: sqlx::Executor<'e, Database = Sqlite>,
 {
     use sqlx::Row as _;
+
+    debug_assert!(limit > 0, "deliveries_since: limit must be > 0");
 
     // Column aliases disambiguate the duplicated message_id so each side of
     // the (Delivery, Message) pair maps cleanly.
