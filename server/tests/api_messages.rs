@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use imessage_server::{
-    api::{AppState, devices::PlaceholderEnvValidator},
+    api::{AppState, devices::DevAllowAllEnvValidator},
     apns::FakePushSender,
     build_app_with_state, build_pool,
 };
@@ -42,7 +42,7 @@ async fn spawn_test_server() -> TestServer {
     // gate in explicitly (production default is OFF — see main.rs).
     let state = AppState::new(
         pool.clone(),
-        Arc::new(PlaceholderEnvValidator),
+        Arc::new(DevAllowAllEnvValidator),
         push.clone(),
         true,
     );

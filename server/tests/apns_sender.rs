@@ -36,7 +36,7 @@ use axum::{
     routing::any,
 };
 use imessage_server::{
-    api::{AppState, devices::PlaceholderEnvValidator},
+    api::{AppState, devices::DevAllowAllEnvValidator},
     apns::{
         PushOutcome, PushSender,
         auth::ApnsAuth,
@@ -183,7 +183,7 @@ async fn spawn_test_server(
     // retry policy is injected with zero delays so retry tests run fast.
     let state = AppState::new(
         pool.clone(),
-        Arc::new(PlaceholderEnvValidator),
+        Arc::new(DevAllowAllEnvValidator),
         Arc::new(sender),
         true,
     )

@@ -1,10 +1,13 @@
 use std::sync::Arc;
 
 use imessage_server::{
-    api::{AppState, devices::PlaceholderEnvValidator},
+    api::{
+        AppState,
+        devices::{ApnsTokenEnvValidator, DevAllowAllEnvValidator, TokenEnvValidator},
+    },
     apns::{
         FakePushSender, PushSender,
-        auth::ApnsAuth,
+        auth::{ApnsAuth, ENV_KEY_ID, ENV_KEY_PATH, ENV_TEAM_ID},
         sender::{ApnsPushSender, ENV_TOPIC},
     },
 };
@@ -20,7 +23,7 @@ fn topic_from_env() -> Option<String> {
 }
 
 #[tokio::main]
-async fn main() {
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
     fmt()
         .with_env_filter(
             EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
@@ -42,31 +45,42 @@ async fn main() {
         );
     }
 
-    // Push sender (Task 6): the real APNs HTTP/2 sender requires BOTH the
-    // Task 5 provider-auth env vars (APNS_KEY_PATH / APNS_KEY_ID /
-    // APNS_TEAM_ID) AND APNS_TOPIC (the app bundle id, §7.3 apns-topic).
-    // Without either, fall back to the fake so the dev flow keeps working
-    // with no Apple assets provisioned — pushes are recorded, not sent.
-    let push_sender: Arc<dyn PushSender> = match (ApnsAuth::from_env(), topic_from_env()) {
-        (Ok(auth), Some(topic)) => {
-            tracing::info!(%topic, "apns configured; using the real ApnsPushSender");
-            Arc::new(ApnsPushSender::new(auth, pool.clone(), topic))
-        }
-        (auth_result, topic) => {
-            if let Err(err) = auth_result {
-                tracing::warn!(error = %err, "apns provider auth not configured");
-            }
-            if topic.is_none() {
-                tracing::warn!("{ENV_TOPIC} not set");
-            }
-            tracing::warn!("falling back to FakePushSender: pushes are recorded, not delivered");
-            Arc::new(FakePushSender::default())
-        }
-    };
+    // APNs is fail-closed by default. The fake sender and allow-all validator
+    // are available only for an explicit dev run with no Apple credentials.
+    let auth_configured = [ENV_KEY_PATH, ENV_KEY_ID, ENV_TEAM_ID]
+        .into_iter()
+        .all(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
+    let topic = topic_from_env();
+    let (env_validator, push_sender): (Arc<dyn TokenEnvValidator>, Arc<dyn PushSender>) =
+        if auth_configured && topic.is_some() {
+            let sender_auth = ApnsAuth::from_env()
+                .map_err(|_| "APNs provider authentication configuration is invalid")?;
+            let validator_auth = ApnsAuth::from_env()
+                .map_err(|_| "APNs provider authentication configuration is invalid")?;
+            let topic = topic.expect("checked present");
+            tracing::info!(%topic, "APNs configured; using provider validation and delivery");
+            (
+                Arc::new(ApnsTokenEnvValidator::new(validator_auth, topic.clone())),
+                Arc::new(ApnsPushSender::new(sender_auth, pool.clone(), topic)),
+            )
+        } else if dev_endpoints {
+            tracing::warn!(
+                "APNs credentials unavailable; using dev-only token validation and fake delivery"
+            );
+            (
+                Arc::new(DevAllowAllEnvValidator),
+                Arc::new(FakePushSender::default()),
+            )
+        } else {
+            return Err(
+                "APNs credentials and APNS_TOPIC are required; set IMESSAGE_DEV_ENDPOINTS=1 only for dev mode"
+                    .into(),
+            );
+        };
 
     let app = imessage_server::build_app_with_state(AppState::new(
         pool,
-        Arc::new(PlaceholderEnvValidator),
+        env_validator,
         push_sender,
         dev_endpoints,
     ));
@@ -76,5 +90,6 @@ async fn main() {
         .expect("bind 127.0.0.1:3000");
     tracing::info!(addr = %listener.local_addr().expect("local addr"), "imessage-server listening");
 
-    axum::serve(listener, app).await.expect("serve");
+    axum::serve(listener, app).await?;
+    Ok(())
 }

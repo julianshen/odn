@@ -31,10 +31,9 @@ use crate::apns::PushSender;
 use crate::worker::reaper::RetryPolicy;
 
 /// Shared application state: the SQLite pool plus the pluggable APNs
-/// token/environment validator (still the placeholder — the real APNs
-/// lookup builds on the Task 6 HTTP client in a later task), the push
-/// sender behind the message send path (wired in `main.rs`: the real
-/// `ApnsPushSender` when APNs is configured, else the fake), and the push
+/// token/environment validator, the push sender behind the message send path
+/// (wired in `main.rs`: the real `ApnsPushSender` when APNs is configured,
+/// or the fake only for explicit dev mode), and the push
 /// retry policy the send path applies inline (Task 6,
 /// [`crate::worker::reaper`]).
 #[derive(Clone)]
@@ -164,6 +163,16 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             error: "env_mismatch",
             detail: detail.into(),
+        }
+    }
+
+    /// `503 {error:"service_unavailable"}` — APNs token validation could
+    /// not be completed; registration is not persisted.
+    pub fn service_unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            error: "service_unavailable",
+            detail: "APNs token validation unavailable".to_owned(),
         }
     }
 

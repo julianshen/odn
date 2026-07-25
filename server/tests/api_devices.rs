@@ -4,16 +4,17 @@
 //! Each test runs the in-process app on an ephemeral port against its own
 //! temp-file SQLite database (the build_app + ephemeral-port pattern from
 //! tests/health.rs), with a stub `TokenEnvValidator` so the env-mismatch
-//! rejection path is deterministic (the real APNs-backed validator lands in
-//! Task 6).
+//! rejection path remains deterministic without contacting APNs.
 
+use std::future::Future;
 use std::net::SocketAddr;
+use std::pin::Pin;
 use std::sync::Arc;
 
 use imessage_server::{
     api::{
         AppState,
-        devices::{TokenEnvValidator, TokenEnvVerdict},
+        devices::{TokenEnvError, TokenEnvValidator, TokenEnvVerdict},
     },
     apns::FakePushSender,
     build_app_with_state, build_pool,
@@ -23,23 +24,40 @@ use serde_json::{Value, json};
 use sqlx::SqlitePool;
 use uuid::Uuid;
 
+struct UnavailableEnvValidator;
+
 /// Stub env validator: token strings prefixed `sandbox-` count as sandbox
 /// tokens, everything else as production — so a test chooses the verdict via
 /// the token string and AC-3.3 can drive the rejection path deterministically.
 struct StubEnvValidator;
 
+impl TokenEnvValidator for UnavailableEnvValidator {
+    fn validate<'a>(
+        &'a self,
+        _apns_token: &'a str,
+        _env: DeviceEnv,
+    ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>> {
+        Box::pin(async { Err(TokenEnvError::Authentication) })
+    }
+}
+
 impl TokenEnvValidator for StubEnvValidator {
-    fn validate(&self, apns_token: &str, env: DeviceEnv) -> TokenEnvVerdict {
+    fn validate<'a>(
+        &'a self,
+        apns_token: &'a str,
+        env: DeviceEnv,
+    ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>> {
         let actual = if apns_token.starts_with("sandbox-") {
             DeviceEnv::Sandbox
         } else {
             DeviceEnv::Production
         };
-        if actual == env {
+        let verdict = if actual == env {
             TokenEnvVerdict::Valid
         } else {
             TokenEnvVerdict::Mismatch
-        }
+        };
+        Box::pin(async move { Ok(verdict) })
     }
 }
 
@@ -59,12 +77,19 @@ async fn spawn_test_server() -> TestServer {
 }
 
 async fn spawn_test_server_with_dev_endpoints(dev_endpoints: bool) -> TestServer {
+    spawn_test_server_with_validator(Arc::new(StubEnvValidator), dev_endpoints).await
+}
+
+async fn spawn_test_server_with_validator(
+    env_validator: Arc<dyn TokenEnvValidator>,
+    dev_endpoints: bool,
+) -> TestServer {
     let dir = tempfile::tempdir().expect("tempdir");
     let url = format!("sqlite:{}", dir.path().join("test.db").display());
     let pool = build_pool(&url).await.expect("build_pool");
     let state = AppState::new(
         pool.clone(),
-        Arc::new(StubEnvValidator),
+        env_validator,
         Arc::new(FakePushSender::default()),
         dev_endpoints,
     );
@@ -159,6 +184,21 @@ async fn device_row(pool: &SqlitePool, device_id: Uuid) -> (Uuid, Option<String>
     .fetch_one(pool)
     .await
     .expect("fetch device row")
+}
+
+/// A validator outage is surfaced as 503 and cannot create a device row.
+#[tokio::test]
+async fn registration_validator_unavailable_returns_503_without_device_row() {
+    let srv = spawn_test_server_with_validator(Arc::new(UnavailableEnvValidator), true).await;
+    let (_user_id, token) = issue_dev_token(srv.addr, "alice@example.com").await;
+    let device_id = Uuid::new_v4();
+
+    let response = register_device(srv.addr, &token, device_id, "sandbox-token", "sandbox").await;
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let body: Value = response.json().await.expect("error response body");
+    assert_eq!(body["error"], "service_unavailable");
+    assert_eq!(body["detail"], "APNs token validation unavailable");
+    assert_eq!(device_count(&srv.pool).await, 0);
 }
 
 /// AC-3.1 — Given an authenticated user with no device, when

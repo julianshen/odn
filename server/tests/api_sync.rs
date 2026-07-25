@@ -4,7 +4,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use imessage_server::{
-    api::{AppState, devices::PlaceholderEnvValidator},
+    api::{AppState, devices::DevAllowAllEnvValidator},
     apns::FakePushSender,
     build_app_with_state, build_pool,
     store::{self, NewMessage},
@@ -26,7 +26,7 @@ async fn spawn_test_server() -> TestServer {
     let pool = build_pool(&url).await.expect("build_pool");
     let state = AppState::new(
         pool.clone(),
-        Arc::new(PlaceholderEnvValidator),
+        Arc::new(DevAllowAllEnvValidator),
         Arc::new(FakePushSender::default()),
         true,
     );

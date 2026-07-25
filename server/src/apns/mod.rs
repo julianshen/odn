@@ -3,11 +3,9 @@
 //!
 //! The `POST /v1/messages` handler persists the message and its delivery
 //! rows FIRST (the §4.1 invariant) and only then calls [`PushSender`] once
-//! per active-token delivery — so the entire send path is testable before a
-//! real APNs connection exists (PRD Risk #1 mitigation). The real HTTP/2
-//! sender is [`sender::ApnsPushSender`] (Task 6); [`FakePushSender`] is the
-//! dev/test fallback wired in `main.rs` when no Apple assets are
-//! configured. ES256 provider-token authentication (the
+//! per active-token delivery. The real HTTP/2 sender is
+//! [`sender::ApnsPushSender`]; [`FakePushSender`] is restricted to explicit
+//! dev/test wiring. ES256 provider-token authentication (the
 //! `authorization: bearer <jwt>` of spec §7.1) lives in [`auth`] (Task 5).
 
 pub mod auth;
@@ -58,8 +56,8 @@ pub trait PushSender: Send + Sync {
 /// `(message_id, seq)` — the delivery's coordinates, so tests can prove the
 /// pushed seq values were committed in `deliveries` BEFORE the push was
 /// attempted (AC-4.1 persist-before-push) — and always reports
-/// [`PushOutcome::Delivered`]. Wired in `main.rs` until Task 6 ships the
-/// real sender. (The Task 4 sketch showed `(String, i64)`; `message_id` is
+/// [`PushOutcome::Delivered`]. (The Task 4 sketch showed `(String, i64)`;
+/// `message_id` is
 /// a [`Uuid`] in the store types, so the record is `(Uuid, i64)`.)
 #[derive(Debug, Default)]
 pub struct FakePushSender {

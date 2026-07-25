@@ -2,13 +2,19 @@
 //! shapes verbatim, §11.1 per-call ownership check + env-mismatch
 //! rejection).
 
+use std::future::Future;
+use std::pin::Pin;
+
 use axum::extract::State;
+use reqwest::StatusCode as ReqwestStatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{ApiError, AppState, Json, auth::AuthenticatedUser};
+use crate::apns::auth::ApnsAuth;
+use crate::apns::sender::{DEFAULT_PRODUCTION_BASE_URL, DEFAULT_SANDBOX_BASE_URL};
 use crate::store::DeviceEnv;
 
 /// Verdict of [`TokenEnvValidator::validate`].
@@ -16,33 +22,171 @@ use crate::store::DeviceEnv;
 pub enum TokenEnvVerdict {
     /// The token belongs to the claimed APNs environment.
     Valid,
-    /// The token belongs to the other APNs environment.
+    /// APNs rejected the token/topic for the claimed environment. This can
+    /// indicate a different environment, but `BadDeviceToken` may also mean
+    /// that the token is malformed or stale.
     Mismatch,
 }
 
-/// Checks that an APNs device token really belongs to the environment the
-/// client claims (spec §11.1, AC-SEC-4): a sandbox token registered with
-/// `env:"production"` (or vice versa) must be rejected at registration
-/// rather than failing silently at push time.
-///
-/// The real implementation — an APNs-backed lookup over the Task 6 HTTP
-/// client — lands with Task 6 and may need to become async then. Until
-/// then, production wires [`PlaceholderEnvValidator`] and tests drive the
-/// rejection path with a stub implementation.
-pub trait TokenEnvValidator: Send + Sync {
-    fn validate(&self, apns_token: &str, env: DeviceEnv) -> TokenEnvVerdict;
+/// Errors while asking APNs to validate a token/environment claim. The
+/// variants deliberately do not retain response bodies or request URLs.
+#[derive(Debug)]
+pub enum TokenEnvError {
+    /// The provider JWT could not be created.
+    Authentication,
+    /// The request could not be completed. The reqwest error has had its URL
+    /// removed before it is retained, because the URL contains the token.
+    Request(reqwest::Error),
+    /// APNs returned a status/reason combination that is not a token mismatch.
+    UnexpectedResponse(ReqwestStatusCode),
+    /// APNs returned a response body that could not be decoded safely.
+    MalformedResponse,
 }
 
-/// Conservative production [`TokenEnvValidator`] placeholder: accepts every
-/// token/env pair. Used until Task 6 wires the real APNs lookup — rejecting
-/// anything without a real lookup would brick registration, so the
-/// placeholder fails open and the rejection path is covered by tests via a
-/// stub validator.
-pub struct PlaceholderEnvValidator;
+impl std::fmt::Display for TokenEnvError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Authentication => f.write_str("APNs authentication unavailable"),
+            Self::Request(_) => f.write_str("APNs request unavailable"),
+            Self::UnexpectedResponse(status) => {
+                write!(f, "APNs returned unexpected status {status}")
+            }
+            Self::MalformedResponse => f.write_str("APNs returned a malformed response"),
+        }
+    }
+}
 
-impl TokenEnvValidator for PlaceholderEnvValidator {
-    fn validate(&self, _apns_token: &str, _env: DeviceEnv) -> TokenEnvVerdict {
-        TokenEnvVerdict::Valid
+impl std::error::Error for TokenEnvError {}
+
+/// Checks that an APNs device token really belongs to the environment the
+/// client claims (spec §11.1, AC-SEC-4). APNs has no token-environment lookup
+/// endpoint, so implementations probe the claimed provider environment.
+pub trait TokenEnvValidator: Send + Sync {
+    fn validate<'a>(
+        &'a self,
+        apns_token: &'a str,
+        env: DeviceEnv,
+    ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>>;
+}
+
+/// APNs-backed token/environment validator. A successful no-op background
+/// probe proves that the claimed environment can address the token/topic.
+/// `BadDeviceToken` can also mean a malformed or stale token, not only a
+/// wrong environment, so mismatch is necessarily a conservative verdict.
+pub struct ApnsTokenEnvValidator {
+    client: reqwest::Client,
+    auth: ApnsAuth,
+    topic: String,
+    sandbox_base_url: String,
+    production_base_url: String,
+}
+
+impl ApnsTokenEnvValidator {
+    /// Construct a validator using Apple's sandbox and production hosts.
+    pub fn new(auth: ApnsAuth, topic: impl Into<String>) -> Self {
+        Self::with_parts(
+            auth,
+            topic,
+            reqwest::Client::new(),
+            DEFAULT_SANDBOX_BASE_URL,
+            DEFAULT_PRODUCTION_BASE_URL,
+        )
+    }
+
+    /// Full constructor and local-HTTP test seam.
+    pub fn with_parts(
+        auth: ApnsAuth,
+        topic: impl Into<String>,
+        client: reqwest::Client,
+        sandbox_base_url: impl Into<String>,
+        production_base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            client,
+            auth,
+            topic: topic.into(),
+            sandbox_base_url: sandbox_base_url.into().trim_end_matches('/').to_owned(),
+            production_base_url: production_base_url.into().trim_end_matches('/').to_owned(),
+        }
+    }
+
+    fn base_url_for(&self, env: DeviceEnv) -> &str {
+        match env {
+            DeviceEnv::Sandbox => &self.sandbox_base_url,
+            DeviceEnv::Production => &self.production_base_url,
+        }
+    }
+
+    async fn validate_request(
+        &self,
+        apns_token: &str,
+        env: DeviceEnv,
+    ) -> Result<TokenEnvVerdict, TokenEnvError> {
+        let jwt = self
+            .auth
+            .provider_jwt()
+            .map_err(|_| TokenEnvError::Authentication)?;
+        let url = format!("{}/3/device/{apns_token}", self.base_url_for(env));
+        let response = self
+            .client
+            .post(url)
+            .bearer_auth(jwt)
+            .header("apns-topic", &self.topic)
+            .header("apns-push-type", "background")
+            .header("apns-priority", "5")
+            .header("apns-expiration", "0")
+            .json(&json!({"aps": {"content-available": 1}}))
+            .send()
+            .await
+            .map_err(|err| TokenEnvError::Request(err.without_url()))?;
+
+        if response.status() == ReqwestStatusCode::OK {
+            return Ok(TokenEnvVerdict::Valid);
+        }
+
+        let status = response.status();
+        let body = response
+            .json::<ApnsErrorResponse>()
+            .await
+            .map_err(|_| TokenEnvError::MalformedResponse)?;
+        if matches!(status.as_u16(), 400 | 404 | 410)
+            && matches!(
+                body.reason.as_str(),
+                "BadDeviceToken" | "DeviceTokenNotForTopic" | "Unregistered"
+            )
+        {
+            return Ok(TokenEnvVerdict::Mismatch);
+        }
+        Err(TokenEnvError::UnexpectedResponse(status))
+    }
+}
+
+impl TokenEnvValidator for ApnsTokenEnvValidator {
+    fn validate<'a>(
+        &'a self,
+        apns_token: &'a str,
+        env: DeviceEnv,
+    ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>> {
+        Box::pin(self.validate_request(apns_token, env))
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ApnsErrorResponse {
+    reason: String,
+}
+
+/// Test/dev-only validator. Production startup permits it only with the
+/// explicit `IMESSAGE_DEV_ENDPOINTS=1` opt-in.
+pub struct DevAllowAllEnvValidator;
+
+impl TokenEnvValidator for DevAllowAllEnvValidator {
+    fn validate<'a>(
+        &'a self,
+        _apns_token: &'a str,
+        _env: DeviceEnv,
+    ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>> {
+        Box::pin(async { Ok(TokenEnvVerdict::Valid) })
     }
 }
 
@@ -73,14 +217,30 @@ pub struct RegisterResponse {
 ///   `WHERE devices.user_id = excluded.user_id`, so a `device_id` already
 ///   bound to a *different* user makes the statement a no-op; the
 ///   in-transaction follow-up SELECT then rejects `403 {error:"forbidden"}`;
-/// - environment (AC-SEC-4): a token/env mismatch is rejected
-///   `400 {error:"env_mismatch"}` and the upsert is rolled back — no
-///   device row survives a rejected registration.
+/// - environment (AC-SEC-4): a token/env mismatch is rejected before the
+///   SQLite transaction with `400 {error:"env_mismatch"}`; no device row is
+///   created by a rejected registration.
 pub async fn register(
     State(state): State<AppState>,
     user: AuthenticatedUser,
     Json(body): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>, ApiError> {
+    // Validate before opening a transaction: APNs network I/O must not hold a
+    // SQLite transaction, and an unavailable provider must not create a row.
+    match state
+        .env_validator
+        .validate(&body.apns_token, body.env)
+        .await
+        .map_err(|_| ApiError::service_unavailable())?
+    {
+        TokenEnvVerdict::Valid => {}
+        TokenEnvVerdict::Mismatch => {
+            return Err(ApiError::env_mismatch(
+                "apns_token does not belong to the claimed APNs environment",
+            ));
+        }
+    }
+
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
 
     // §11.1 ownership, folded into the upsert: the conflict update lands
@@ -128,18 +288,6 @@ pub async fn register(
                 "device upsert affected no rows but no conflicting owner exists",
             )),
         };
-    }
-
-    // AC-SEC-4 / §11.1: reject a token/env mismatch before committing.
-    // Returning here drops `tx`, rolling the upsert back — no device row
-    // survives a rejected registration.
-    //
-    // TODO(Task 6): move validation before pool.begin() when validator
-    // becomes async (network I/O must not run inside the tx).
-    if state.env_validator.validate(&body.apns_token, body.env) == TokenEnvVerdict::Mismatch {
-        return Err(ApiError::env_mismatch(
-            "apns_token does not belong to the claimed APNs environment",
-        ));
     }
 
     let (last_seen_seq,): (i64,) =
