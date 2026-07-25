@@ -44,6 +44,9 @@ public final class MessageStore: @unchecked Sendable {
             try execute("PRAGMA journal_mode = WAL")
             try execute("PRAGMA foreign_keys = ON")
             try migrate()
+            if case .file(let url) = location {
+                try protectSQLiteFiles(at: url)
+            }
         } catch {
             sqlite3_close(handle)
             throw error
@@ -75,7 +78,9 @@ public final class MessageStore: @unchecked Sendable {
                     VALUES (?, ?, ?, ?, ?, ?, ?, 'delivered', ?)
                     ON CONFLICT(message_id) DO UPDATE SET
                       body = CASE WHEN excluded.body = '' THEN messages.body ELSE excluded.body END,
+                      sender_handle = excluded.sender_handle,
                       received_at = MAX(messages.received_at, excluded.received_at),
+                      seq = CASE WHEN excluded.seq > 0 THEN excluded.seq ELSE messages.seq END,
                       state = CASE WHEN messages.state = 'read' THEN 'read' ELSE 'delivered' END,
                       source = CASE WHEN excluded.body = '' THEN messages.source ELSE excluded.source END
                     """,
@@ -190,6 +195,65 @@ public final class MessageStore: @unchecked Sendable {
         }
     }
 
+    public func setTone(_ filename: String?, for conversationID: UUID) throws {
+        try synchronized {
+            try execute(
+                "UPDATE conversations SET tone_name = ? WHERE conversation_id = ?",
+                binds: [
+                    filename.map(Bind.text) ?? .null,
+                    .text(conversationID.uuidString),
+                ]
+            )
+        }
+    }
+
+    public func tone(for conversationID: UUID) throws -> String? {
+        try synchronized {
+            try scalarText(
+                "SELECT tone_name FROM conversations WHERE conversation_id = ?",
+                binds: [.text(conversationID.uuidString)]
+            )
+        }
+    }
+
+    public func markRead(conversationID: UUID) throws {
+        try synchronized {
+            try execute("BEGIN IMMEDIATE")
+            do {
+                try execute(
+                    "UPDATE messages SET state = 'read' WHERE conversation_id = ?",
+                    binds: [.text(conversationID.uuidString)]
+                )
+                try execute(
+                    "UPDATE conversations SET unread_count = 0 WHERE conversation_id = ?",
+                    binds: [.text(conversationID.uuidString)]
+                )
+                try execute("COMMIT")
+            } catch {
+                try? execute("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
+    public func resetAccountData() throws {
+        try synchronized {
+            try execute("BEGIN IMMEDIATE")
+            do {
+                try execute("DELETE FROM outbox")
+                try execute("DELETE FROM messages")
+                try execute("DELETE FROM conversations")
+                try execute(
+                    "UPDATE sync_state SET device_seq_high = 0, last_full_sync_at = NULL WHERE singleton = 1"
+                )
+                try execute("COMMIT")
+            } catch {
+                try? execute("ROLLBACK")
+                throw error
+            }
+        }
+    }
+
     public func highWatermark() throws -> Int64 {
         try synchronized {
             try scalarInt("SELECT device_seq_high FROM sync_state WHERE singleton = 1") ?? 0
@@ -203,19 +267,54 @@ public final class MessageStore: @unchecked Sendable {
         createdAt: Date
     ) throws {
         try synchronized {
-            try execute(
-                """
-                INSERT OR IGNORE INTO outbox
-                  (message_id, conversation_id, body, created_at, send_state)
-                VALUES (?, ?, ?, ?, 'pending')
-                """,
-                binds: [
+            try execute("BEGIN IMMEDIATE")
+            do {
+                let common: [Bind] = [
                     .text(id.uuidString),
                     .text(conversationID.uuidString),
                     .text(body),
                     .double(createdAt.timeIntervalSince1970),
                 ]
-            )
+                try execute(
+                    """
+                    INSERT OR IGNORE INTO outbox
+                      (message_id, conversation_id, body, created_at, send_state)
+                    VALUES (?, ?, ?, ?, 'pending')
+                    """,
+                    binds: common
+                )
+                try execute(
+                    """
+                    INSERT OR IGNORE INTO messages
+                      (message_id, conversation_id, sender_handle, body, sent_at,
+                       received_at, seq, state, source)
+                    VALUES (?, ?, 'You', ?, ?, ?, 0, 'pending', 'outbox')
+                    """,
+                    binds: [
+                        .text(id.uuidString),
+                        .text(conversationID.uuidString),
+                        .text(body),
+                        .double(createdAt.timeIntervalSince1970),
+                        .double(createdAt.timeIntervalSince1970),
+                    ]
+                )
+                try execute(
+                    """
+                    UPDATE conversations
+                    SET last_message_preview = ?, last_activity_at = MAX(last_activity_at, ?)
+                    WHERE conversation_id = ?
+                    """,
+                    binds: [
+                        .text(body),
+                        .double(createdAt.timeIntervalSince1970),
+                        .text(conversationID.uuidString),
+                    ]
+                )
+                try execute("COMMIT")
+            } catch {
+                try? execute("ROLLBACK")
+                throw error
+            }
         }
     }
 
@@ -223,12 +322,20 @@ public final class MessageStore: @unchecked Sendable {
         try synchronized {
             if state == .sent {
                 try execute(
+                    "UPDATE messages SET state = 'delivered' WHERE message_id = ?",
+                    binds: [.text(id.uuidString)]
+                )
+                try execute(
                     "DELETE FROM outbox WHERE message_id = ?",
                     binds: [.text(id.uuidString)]
                 )
             } else {
                 try execute(
                     "UPDATE outbox SET send_state = ? WHERE message_id = ?",
+                    binds: [.text(state.rawValue), .text(id.uuidString)]
+                )
+                try execute(
+                    "UPDATE messages SET state = ? WHERE message_id = ?",
                     binds: [.text(state.rawValue), .text(id.uuidString)]
                 )
             }
@@ -267,7 +374,8 @@ public final class MessageStore: @unchecked Sendable {
               title TEXT NOT NULL,
               last_message_preview TEXT NOT NULL DEFAULT '',
               last_activity_at REAL NOT NULL DEFAULT 0,
-              unread_count INTEGER NOT NULL DEFAULT 0
+              unread_count INTEGER NOT NULL DEFAULT 0,
+              tone_name TEXT
             );
             CREATE TABLE IF NOT EXISTS messages (
               message_id TEXT PRIMARY KEY,
@@ -296,6 +404,12 @@ public final class MessageStore: @unchecked Sendable {
             );
             """
         )
+        let hasToneColumn = try scalarInt(
+            "SELECT COUNT(*) FROM pragma_table_info('conversations') WHERE name = 'tone_name'"
+        ) ?? 0
+        if hasToneColumn == 0 {
+            try execute("ALTER TABLE conversations ADD COLUMN tone_name TEXT")
+        }
     }
 
     private func recomputeHighWatermark() throws {
@@ -324,6 +438,7 @@ public final class MessageStore: @unchecked Sendable {
         case text(String)
         case integer(Int64)
         case double(Double)
+        case null
     }
 
     private func execute(_ sql: String, binds: [Bind] = []) throws {
@@ -378,6 +493,8 @@ public final class MessageStore: @unchecked Sendable {
                 result = sqlite3_bind_int64(statement, index, value)
             case .double(let value):
                 result = sqlite3_bind_double(statement, index, value)
+            case .null:
+                result = sqlite3_bind_null(statement, index)
             }
             guard result == SQLITE_OK else { throw sqliteError() }
         }
@@ -390,6 +507,23 @@ public final class MessageStore: @unchecked Sendable {
 
     private func sqliteError() -> MessageStoreError {
         MessageStoreError.sqlite(String(cString: sqlite3_errmsg(database)))
+    }
+
+    private func protectSQLiteFiles(at databaseURL: URL) throws {
+        #if os(iOS)
+        let fileManager = FileManager.default
+        let paths = [
+            databaseURL.path,
+            databaseURL.path + "-wal",
+            databaseURL.path + "-shm",
+        ]
+        for path in paths where fileManager.fileExists(atPath: path) {
+            try fileManager.setAttributes(
+                [.protectionKey: FileProtectionType.completeUntilFirstUserAuthentication],
+                ofItemAtPath: path
+            )
+        }
+        #endif
     }
 }
 

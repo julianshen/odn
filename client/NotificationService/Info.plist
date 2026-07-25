@@ -6,6 +6,7 @@
     <key>CFBundleShortVersionString</key><string>1.0</string>
     <key>CFBundleVersion</key><string>1</string>
     <key>MessageServerURL</key><string>https://messages.example.com</string>
+    <key>KeychainAccessGroup</key><string>$(AppIdentifierPrefix)com.example.MessageReplica.shared</string>
     <key>NSExtension</key>
     <dict>
         <key>NSExtensionPointIdentifier</key><string>com.apple.usernotifications.service</string>

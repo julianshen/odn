@@ -88,6 +88,49 @@ struct MessageStoreTests {
         #expect(conversation.unreadCount == 1)
     }
 
+    @Test("Conversation tone is shared with notification processing")
+    func persistsConversationTone() throws {
+        let store = try MessageStore(location: .memory)
+        let conversationID = UUID()
+        try store.upsertConversation(id: conversationID, memberHandles: ["alice"])
+
+        try store.setTone("custom.caf", for: conversationID)
+
+        #expect(try store.tone(for: conversationID) == "custom.caf")
+    }
+
+    @Test("Opening a conversation marks its messages read and clears unread count")
+    func marksConversationRead() throws {
+        let store = try MessageStore(location: .memory)
+        let conversationID = UUID()
+        try store.ingest(message(sequence: 1, conversationID: conversationID))
+
+        try store.markRead(conversationID: conversationID)
+
+        #expect(try store.conversations().first?.unreadCount == 0)
+        #expect(try store.messages(in: conversationID).first?.state == .read)
+    }
+
+    @Test("Account reset removes offline history, sync state, and outbox")
+    func resetsAccountData() throws {
+        let store = try MessageStore(location: .memory)
+        let conversationID = UUID()
+        try store.ingest(message(sequence: 1, conversationID: conversationID))
+        try store.enqueue(
+            id: UUID(),
+            conversationID: conversationID,
+            body: "pending",
+            createdAt: Date()
+        )
+
+        try store.resetAccountData()
+
+        #expect(try store.conversations().isEmpty)
+        #expect(try store.messages(in: conversationID).isEmpty)
+        #expect(try store.outbox().isEmpty)
+        #expect(try store.highWatermark() == 0)
+    }
+
     private func message(
         sequence: Int64,
         conversationID: UUID,

@@ -30,4 +30,10 @@ struct APIClientTests {
             _ = try APIClient(baseURL: #require(URL(string: "http://messages.example")))
         }
     }
+
+    @Test("Default transport requires TLS 1.3")
+    func requiresTLS13() {
+        let configuration = APIClient.secureSessionConfiguration()
+        #expect(configuration.tlsMinimumSupportedProtocolVersion == .TLSv13)
+    }
 }

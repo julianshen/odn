@@ -17,6 +17,7 @@
 		56829CE9A8F0B43606C1996B /* MessageReplicaApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 51A158AC49AC468E245067B4 /* MessageReplicaApp.swift */; };
 		6224FC835567136E66FF89D3 /* MessageStoreTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6408BBE458F38983094D876F /* MessageStoreTests.swift */; };
 		84A788973DEBD2F885E11D04 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = BDDBB27CA102619F594A9240 /* AppModel.swift */; };
+		8FEFE1E452B23EAC55337841 /* TonePolicyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F4F0E7190C9EBDF0C2510647 /* TonePolicyTests.swift */; };
 		949FBC702EAFD9E7E0709D68 /* SettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3491F0B8F662A854B59CDA57 /* SettingsView.swift */; };
 		B0F09A9CC1E4B0C9B2B638AD /* OutboxTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B754F489EBDBADAFA70979E6 /* OutboxTests.swift */; };
 		C749FAD7668D8543402CF02B /* PushPayloadTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 547B626B37CA747E21F383E6 /* PushPayloadTests.swift */; };
@@ -67,6 +68,7 @@
 		C8D55CAE59738000553B3BAD /* APIClientTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = APIClientTests.swift; sourceTree = "<group>"; };
 		E01935A70D63D65AD51D885A /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		F2A47073ECC05BE00F35D05F /* ConversationListView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ConversationListView.swift; sourceTree = "<group>"; };
+		F4F0E7190C9EBDF0C2510647 /* TonePolicyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TonePolicyTests.swift; sourceTree = "<group>"; };
 		FC60BFF83734AECA8A1F6092 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -106,6 +108,7 @@
 				B754F489EBDBADAFA70979E6 /* OutboxTests.swift */,
 				547B626B37CA747E21F383E6 /* PushPayloadTests.swift */,
 				7DF2E1DE6429D4BF23DBBAC7 /* SyncEngineTests.swift */,
+				F4F0E7190C9EBDF0C2510647 /* TonePolicyTests.swift */,
 			);
 			name = MessageClientCoreTests;
 			path = Tests/MessageClientCoreTests;
@@ -295,6 +298,7 @@
 				B0F09A9CC1E4B0C9B2B638AD /* OutboxTests.swift in Sources */,
 				C749FAD7668D8543402CF02B /* PushPayloadTests.swift in Sources */,
 				336A20E82B7BB9B4B9335BED /* SyncEngineTests.swift in Sources */,
+				8FEFE1E452B23EAC55337841 /* TonePolicyTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

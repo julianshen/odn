@@ -4,6 +4,7 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(AppModel.self) private var model
     @State private var bearerToken = ""
+    @State private var criticalSounds = false
 
     var body: some View {
         NavigationStack {
@@ -15,6 +16,20 @@ struct SettingsView: View {
                         .font(.footnote)
                         .foregroundStyle(.secondary)
                 }
+                Section("Notification Sound") {
+                    Toggle("Critical Alerts", isOn: $criticalSounds)
+                    Text("Requires Apple’s Critical Alerts entitlement and explicit permission. Otherwise standard sounds respect Silent Mode and Focus.")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
+                Section {
+                    Button("Sign Out", role: .destructive) {
+                        Task {
+                            await model.signOut()
+                            dismiss()
+                        }
+                    }
+                }
             }
             .navigationTitle("Settings")
             .toolbar {
@@ -24,13 +39,16 @@ struct SettingsView: View {
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Save") {
                         Task {
-                            await model.saveBearerToken(bearerToken)
+                            if !bearerToken.isEmpty {
+                                await model.saveBearerToken(bearerToken)
+                            }
+                            await model.setCriticalSounds(criticalSounds)
                             dismiss()
                         }
                     }
-                    .disabled(bearerToken.isEmpty)
                 }
             }
+            .onAppear { criticalSounds = model.criticalSoundEnabled }
         }
     }
 }

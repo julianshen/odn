@@ -5,6 +5,7 @@ public enum CredentialKey: String, Sendable {
     case bearerToken
     case deviceID
     case apnsToken
+    case criticalSoundEnabled
 }
 
 public enum CredentialError: Error {

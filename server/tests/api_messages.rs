@@ -336,13 +336,13 @@ async fn ac_4_3_stale_device_gets_row_no_push() {
     assert_eq!(resp.status(), reqwest::StatusCode::ACCEPTED);
 
     // BOTH devices get a deliveries row — the stale device's row waits for
-    // catch-up (spec §5.3, AC-DEL-2). The active device is at seq 2 (it
-    // received the first message); the stale device's stream starts at 1.
+    // catch-up (spec §5.3, AC-DEL-2). Both devices are at seq 2: registration
+    // backfilled the first message into the new device's stream (AC-REG-6).
     let mut deliveries = deliveries_of(&srv.pool, message_id).await;
     deliveries.sort();
     let mut expected = vec![
         (device_active, 2, Some("delivered".to_owned())),
-        (device_stale, 1, None),
+        (device_stale, 2, None),
     ];
     expected.sort();
     assert_eq!(
@@ -455,4 +455,34 @@ async fn member_can_fetch_full_message_but_non_member_cannot() {
         .await
         .expect("GET message as non-member");
     assert_eq!(forbidden.status(), reqwest::StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn revoked_device_is_excluded_from_future_fanout() {
+    let srv = spawn_test_server().await;
+    let (user, token) = issue_dev_token(srv.addr, "alice@example.com").await;
+    let device_id = Uuid::new_v4();
+    register_device(srv.addr, &token, device_id, "sandbox-token").await;
+    let conversation_id = Uuid::new_v4();
+    create_conversation(&srv.pool, conversation_id, &[user]).await;
+
+    let response = reqwest::Client::new()
+        .post(format!("http://{}/v1/devices/unregister", srv.addr))
+        .bearer_auth(&token)
+        .json(&json!({"device_id": device_id}))
+        .send()
+        .await
+        .expect("unregister device");
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+
+    let sent = send_message(
+        srv.addr,
+        &token,
+        Uuid::new_v4(),
+        conversation_id,
+        "after sign out",
+    )
+    .await;
+    assert_eq!(sent.status(), reqwest::StatusCode::ACCEPTED);
+    assert_eq!(row_count(&srv.pool, "deliveries").await, 0);
 }

@@ -95,9 +95,10 @@ pub async fn get(
 /// be distinguished and excluded (that inclusion is also semantically right
 /// for the multi-device personal build: the sender's other devices receive
 /// their own sent messages, and the sending device itself dedups on
-/// `message_id`, spec §4.2). Rows are created for `stale`/`revoked` devices
-/// too (AC-4.3 / AC-REG-4: catch-up sync serves them later — a stale or
-/// re-registered device resumes with its `seq` stream intact); only
+/// `message_id`, spec §4.2). Rows are created for `stale` devices too
+/// (AC-4.3 / AC-REG-4: catch-up sync serves them later — a stale or
+/// re-registered device resumes with its `seq` stream intact). Revoked
+/// devices are excluded because explicit sign-out terminates fan-out; only
 /// `token_state='active'` devices receive a push.
 ///
 /// Idempotency (AC-4.2 / AC-DEL-5): a `message_id` that is already
@@ -156,11 +157,11 @@ pub async fn send(
 
     // Fan-out target set: every device of every conversation member, any
     // token_state (see the fn docs for why the sender's own devices are
-    // included and why non-active devices still get rows).
+    // included and why stale devices still get rows).
     let device_ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT d.device_id FROM devices d
          JOIN conversation_members cm ON cm.user_id = d.user_id
-         WHERE cm.conversation_id = ?",
+         WHERE cm.conversation_id = ? AND d.token_state != 'revoked'",
     )
     .bind(body.conversation_id)
     .fetch_all(&state.pool)
@@ -210,7 +211,7 @@ pub async fn send(
 
     for (device_id, seq, token_state) in committed {
         if token_state != TokenState::Active {
-            // Stale/revoked: the row waits for catch-up sync (AC-4.3).
+            // Stale (or concurrently revoked): the row waits for catch-up.
             continue;
         }
         let delivery = Delivery {

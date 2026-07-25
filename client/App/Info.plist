@@ -7,6 +7,7 @@
     <key>CFBundleVersion</key><string>1</string>
     <key>UILaunchScreen</key><dict/>
     <key>MessageServerURL</key><string>https://messages.example.com</string>
+    <key>KeychainAccessGroup</key><string>$(AppIdentifierPrefix)com.example.MessageReplica.shared</string>
     <key>UIBackgroundModes</key><array><string>remote-notification</string></array>
 </dict>
 </plist>

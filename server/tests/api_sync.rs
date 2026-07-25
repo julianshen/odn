@@ -250,6 +250,26 @@ async fn sync_serves_stale_device_deliveries() {
 }
 
 #[tokio::test]
+async fn ac_reg_6_new_device_registration_backfills_existing_history() {
+    let server = spawn_test_server().await;
+    let (user_id, token) = issue_dev_token(server.addr, "alice@example.com").await;
+    let old_device = Uuid::new_v4();
+    let new_device = Uuid::new_v4();
+    let conversation_id = Uuid::new_v4();
+    register_device(server.addr, &token, old_device).await;
+    insert_conversation(&server.pool, conversation_id, user_id).await;
+    insert_deliveries(&server.pool, user_id, conversation_id, old_device, 3).await;
+
+    register_device(server.addr, &token, new_device).await;
+
+    let response = sync_request(server.addr, Some(&token), new_device, "since=0&limit=10").await;
+    assert_eq!(response.status(), reqwest::StatusCode::OK);
+    let body: Value = response.json().await.expect("new-device sync body");
+    assert_eq!(response_seqs(&body), vec![1, 2, 3]);
+    assert_eq!(body["messages"][0]["body"], "message 1");
+}
+
+#[tokio::test]
 async fn sync_default_limit_and_invalid_limits_are_rejected_consistently() {
     let server = spawn_test_server().await;
     let (user_id, token) = issue_dev_token(server.addr, "alice@example.com").await;

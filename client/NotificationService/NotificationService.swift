@@ -21,11 +21,13 @@ final class NotificationService: UNNotificationServiceExtension {
         }
 
         Task {
-            let soundName = await NotificationProcessor.process(payload)
+            let result = await NotificationProcessor.process(payload)
+            let soundName = result.soundName
             if let soundName {
-                context.content.sound = UNNotificationSound(
-                    named: UNNotificationSoundName(rawValue: soundName)
-                )
+                let name = UNNotificationSoundName(rawValue: soundName)
+                context.content.sound = result.isCritical
+                    ? .criticalSoundNamed(name, withAudioVolume: 1)
+                    : UNNotificationSound(named: name)
             } else {
                 context.content.sound = .default
             }
@@ -65,8 +67,13 @@ private final class NotificationContext: @unchecked Sendable {
     }
 }
 
+private struct NotificationResult: Sendable {
+    let soundName: String?
+    let isCritical: Bool
+}
+
 private enum NotificationProcessor {
-    static func process(_ payload: PushMessagePayload) async -> String? {
+    static func process(_ payload: PushMessagePayload) async -> NotificationResult {
         do {
             var body = payload.body
             if payload.isTruncated,
@@ -88,7 +95,15 @@ private enum NotificationProcessor {
             }
             let store = try MessageStore(location: .file(ClientEnvironment.databaseURL()))
             try store.ingest(payload.incoming(body: body))
-            return payload.soundName
+            let localTone = try store.tone(for: payload.conversationID)
+            let credentials = CredentialStore(
+                accessGroup: ClientEnvironment.keychainAccessGroup
+            )
+            let critical = (try? credentials.value(for: .criticalSoundEnabled)) == "true"
+            return NotificationResult(
+                soundName: localTone ?? payload.soundName,
+                isCritical: critical
+            )
         } catch {
             // BFU and fetch failures degrade to a placeholder/default tone.
             if let store = try? MessageStore(
@@ -96,7 +111,7 @@ private enum NotificationProcessor {
             ) {
                 try? store.ingest(payload.incoming())
             }
-            return nil
+            return NotificationResult(soundName: nil, isCritical: false)
         }
     }
 }

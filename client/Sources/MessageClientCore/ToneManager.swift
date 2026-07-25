@@ -14,10 +14,21 @@ public enum TonePolicy {
     }
 }
 
-public enum ToneImportError: Error, Equatable {
+public enum ToneImportError: LocalizedError, Equatable {
     case unsupportedFormat
     case durationExceedsLimit
     case invalidDuration
+
+    public var errorDescription: String? {
+        switch self {
+        case .unsupportedFormat:
+            "Choose a CAF, AIF, or WAV notification sound."
+        case .durationExceedsLimit:
+            "Notification sounds must be 30 seconds or shorter."
+        case .invalidDuration:
+            "The selected audio file has no playable duration."
+        }
+    }
 }
 
 public actor ToneManager {

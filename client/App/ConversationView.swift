@@ -1,10 +1,12 @@
 import MessageClientCore
 import SwiftUI
+import UniformTypeIdentifiers
 
 struct ConversationView: View {
     @Environment(AppModel.self) private var model
     let conversationID: UUID
     @State private var draft = ""
+    @State private var importingTone = false
 
     private var messages: [StoredMessage] {
         model.messages(in: conversationID)
@@ -33,6 +35,20 @@ struct ConversationView: View {
         }
         .navigationTitle("Conversation")
         .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            Button("Choose Tone", systemImage: "speaker.wave.2") {
+                importingTone = true
+            }
+        }
+        .fileImporter(
+            isPresented: $importingTone,
+            allowedContentTypes: [.audio],
+            allowsMultipleSelection: false
+        ) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            Task { await model.importTone(from: url, for: conversationID) }
+        }
+        .task { model.markRead(conversationID) }
     }
 
     private func send() {

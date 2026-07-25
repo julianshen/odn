@@ -381,6 +381,34 @@ where
         };
     }
 
+    if existing.is_none() {
+        // A genuinely new installation needs a complete per-device stream,
+        // including messages that predate the device. Assign a deterministic
+        // fresh sequence in canonical receive order. INSERT OR IGNORE makes
+        // this safe if two same-user registration requests raced after the
+        // pre-read; SQLite serializes their write transactions.
+        sqlx::query(
+            "INSERT OR IGNORE INTO deliveries (message_id, recipient_device_id, seq)
+             SELECT m.message_id, ?,
+                    ROW_NUMBER() OVER (ORDER BY m.received_at ASC, m.message_id ASC)
+             FROM messages m
+             JOIN conversation_members cm
+               ON cm.conversation_id = m.conversation_id
+             WHERE cm.user_id = ?
+               AND NOT EXISTS (
+                 SELECT 1 FROM deliveries d
+                 WHERE d.message_id = m.message_id
+                   AND d.recipient_device_id = ?
+               )",
+        )
+        .bind(body.device_id)
+        .bind(user.0)
+        .bind(body.device_id)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?;
+    }
+
     let (last_seen_seq,): (i64,) =
         sqlx::query_as("SELECT last_seen_seq FROM devices WHERE device_id = ?")
             .bind(body.device_id)

@@ -136,16 +136,24 @@ public actor APIClient: MessagingAPI {
     private let encoder: JSONEncoder
     private let decoder: JSONDecoder
 
-    public init(baseURL: URL, session: URLSession = .shared) throws {
+    public init(baseURL: URL, session: URLSession? = nil) throws {
         guard baseURL.scheme?.lowercased() == "https" else {
             throw APIError.insecureTransport
         }
         self.baseURL = baseURL
-        self.session = session
+        self.session = session ?? URLSession(
+            configuration: Self.secureSessionConfiguration()
+        )
         encoder = JSONEncoder()
         decoder = JSONDecoder()
         encoder.dateEncodingStrategy = .iso8601
         decoder.dateDecodingStrategy = .iso8601
+    }
+
+    public nonisolated static func secureSessionConfiguration() -> URLSessionConfiguration {
+        let configuration = URLSessionConfiguration.default
+        configuration.tlsMinimumSupportedProtocolVersion = .TLSv13
+        return configuration
     }
 
     public func register(
@@ -208,6 +216,18 @@ public actor APIClient: MessagingAPI {
             "v1/devices/ack",
             token: token,
             body: Body(deviceID: deviceID, sequence: sequence)
+        )
+    }
+
+    public func unregister(token: String, deviceID: UUID) async throws {
+        struct Body: Encodable {
+            let deviceID: UUID
+            enum CodingKeys: String, CodingKey { case deviceID = "device_id" }
+        }
+        let _: EmptyResponse = try await post(
+            "v1/devices/unregister",
+            token: token,
+            body: Body(deviceID: deviceID)
         )
     }
 
