@@ -276,3 +276,49 @@ async fn conversations_require_bearer_authentication() {
         "unauthorized"
     );
 }
+
+/// SQLite deferred transactions can fail when concurrent readers upgrade to
+/// writers. Conversation creation writes its provisional row first, so a
+/// burst of independent creates serializes instead of returning 500s.
+#[tokio::test]
+async fn concurrent_creates_do_not_return_internal_error() {
+    let server = spawn_test_server().await;
+    let (_user_a, token_a) = issue_dev_token(server.addr, "alice@example.com").await;
+    let (_user_b, _token_b) = issue_dev_token(server.addr, "bob@example.com").await;
+    let request_count = 32;
+    let barrier = Arc::new(tokio::sync::Barrier::new(request_count));
+    let client = reqwest::Client::new();
+    let mut requests = Vec::with_capacity(request_count);
+
+    for _ in 0..request_count {
+        let barrier = Arc::clone(&barrier);
+        let client = client.clone();
+        let token = token_a.clone();
+        let url = format!("http://{}/v1/conversations", server.addr);
+        requests.push(tokio::spawn(async move {
+            barrier.wait().await;
+            client
+                .post(url)
+                .bearer_auth(token)
+                .json(&json!({"member_handles": ["bob@example.com"]}))
+                .send()
+                .await
+                .expect("concurrent create request")
+        }));
+    }
+
+    for request in requests {
+        assert_eq!(
+            request.await.expect("concurrent request task").status(),
+            reqwest::StatusCode::CREATED
+        );
+    }
+    assert_eq!(
+        row_count(&server.pool, "conversations").await,
+        request_count as i64
+    );
+    assert_eq!(
+        row_count(&server.pool, "conversation_members").await,
+        (request_count * 2) as i64
+    );
+}

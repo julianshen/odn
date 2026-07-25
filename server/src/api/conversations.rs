@@ -64,35 +64,9 @@ pub async fn create(
     }
 
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
-    let creator_handle: String = sqlx::query_scalar("SELECT handle FROM users WHERE user_id = ?")
-        .bind(user.0)
-        .fetch_one(&mut *tx)
-        .await
-        .map_err(ApiError::internal)?;
-    if body
-        .member_handles
-        .iter()
-        .any(|handle| handle == &creator_handle)
-    {
-        return Err(ApiError::bad_request(
-            "creator is added automatically and must not be listed",
-        ));
-    }
-
-    let mut member_ids = Vec::with_capacity(body.member_handles.len() + 1);
-    member_ids.push(user.0);
-    for handle in &body.member_handles {
-        let user_id: Option<Uuid> =
-            sqlx::query_scalar("SELECT user_id FROM users WHERE handle = ?")
-                .bind(handle)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(ApiError::internal)?;
-        let user_id = user_id
-            .ok_or_else(|| ApiError::unknown_handle(format!("unknown member handle: {handle}")))?;
-        member_ids.push(user_id);
-    }
-
+    // SQLite starts deferred transactions. Write the conversation row before
+    // any reads so concurrent creates acquire the writer lock up front rather
+    // than failing while upgrading a read transaction to a writer.
     let conversation_id = Uuid::new_v4();
     sqlx::query("INSERT INTO conversations (conversation_id, created_at) VALUES (?, ?)")
         .bind(conversation_id)
@@ -100,6 +74,26 @@ pub async fn create(
         .execute(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
+
+    let mut member_ids = Vec::with_capacity(body.member_handles.len() + 1);
+    member_ids.push(user.0);
+    for handle in &body.member_handles {
+        let member_id: Option<Uuid> =
+            sqlx::query_scalar("SELECT user_id FROM users WHERE handle = ?")
+                .bind(handle)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(ApiError::internal)?;
+        let member_id = member_id
+            .ok_or_else(|| ApiError::unknown_handle(format!("unknown member handle: {handle}")))?;
+        if member_id == user.0 {
+            return Err(ApiError::bad_request(
+                "creator is added automatically and must not be listed",
+            ));
+        }
+        member_ids.push(member_id);
+    }
+
     for member_id in member_ids {
         sqlx::query("INSERT INTO conversation_members (conversation_id, user_id) VALUES (?, ?)")
             .bind(conversation_id)
