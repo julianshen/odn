@@ -4,12 +4,15 @@
 //! The `POST /v1/messages` handler persists the message and its delivery
 //! rows FIRST (the §4.1 invariant) and only then calls [`PushSender`] once
 //! per active-token delivery — so the entire send path is testable before a
-//! real APNs connection exists (PRD Risk #1 mitigation). [`FakePushSender`]
-//! is wired in `main.rs` for now; the real HTTP/2 sender lands in Task 6.
-//! ES256 provider-token authentication (the `authorization: bearer <jwt>`
-//! of spec §7.1) lives in [`auth`] (Task 5).
+//! real APNs connection exists (PRD Risk #1 mitigation). The real HTTP/2
+//! sender is [`sender::ApnsPushSender`] (Task 6); [`FakePushSender`] is the
+//! dev/test fallback wired in `main.rs` when no Apple assets are
+//! configured. ES256 provider-token authentication (the
+//! `authorization: bearer <jwt>` of spec §7.1) lives in [`auth`] (Task 5).
 
 pub mod auth;
+pub mod payload;
+pub mod sender;
 
 use std::future::Future;
 use std::pin::Pin;
@@ -29,7 +32,9 @@ pub enum PushOutcome {
     /// correctness backstop regardless.
     TemporaryFailure(String),
     /// APNs reported the token dead (`410 Unregistered`): the delivery row
-    /// is retained (AC-REG-4) and Task 6's reaper marks the device `stale`.
+    /// is retained (AC-REG-4) and the Task 6 reaper
+    /// ([`crate::worker::reaper::reap_unregistered`]) marks the device
+    /// `stale`.
     Unregistered,
 }
 

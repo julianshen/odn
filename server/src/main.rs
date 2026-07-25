@@ -2,9 +2,22 @@ use std::sync::Arc;
 
 use imessage_server::{
     api::{AppState, devices::PlaceholderEnvValidator},
-    apns::FakePushSender,
+    apns::{
+        FakePushSender, PushSender,
+        auth::ApnsAuth,
+        sender::{ApnsPushSender, ENV_TOPIC},
+    },
 };
 use tracing_subscriber::{EnvFilter, fmt};
+
+/// `APNS_TOPIC` (§7.3 `apns-topic`, the app bundle id), or `None` when
+/// unset or blank.
+fn topic_from_env() -> Option<String> {
+    match std::env::var(ENV_TOPIC) {
+        Ok(topic) if !topic.trim().is_empty() => Some(topic),
+        _ => None,
+    }
+}
 
 #[tokio::main]
 async fn main() {
@@ -29,12 +42,32 @@ async fn main() {
         );
     }
 
-    // The fake sender records pushes without contacting APNs; the real
-    // HTTP/2 sender replaces it in Task 6.
+    // Push sender (Task 6): the real APNs HTTP/2 sender requires BOTH the
+    // Task 5 provider-auth env vars (APNS_KEY_PATH / APNS_KEY_ID /
+    // APNS_TEAM_ID) AND APNS_TOPIC (the app bundle id, §7.3 apns-topic).
+    // Without either, fall back to the fake so the dev flow keeps working
+    // with no Apple assets provisioned — pushes are recorded, not sent.
+    let push_sender: Arc<dyn PushSender> = match (ApnsAuth::from_env(), topic_from_env()) {
+        (Ok(auth), Some(topic)) => {
+            tracing::info!(%topic, "apns configured; using the real ApnsPushSender");
+            Arc::new(ApnsPushSender::new(auth, pool.clone(), topic))
+        }
+        (auth_result, topic) => {
+            if let Err(err) = auth_result {
+                tracing::warn!(error = %err, "apns provider auth not configured");
+            }
+            if topic.is_none() {
+                tracing::warn!("{ENV_TOPIC} not set");
+            }
+            tracing::warn!("falling back to FakePushSender: pushes are recorded, not delivered");
+            Arc::new(FakePushSender::default())
+        }
+    };
+
     let app = imessage_server::build_app_with_state(AppState::new(
         pool,
         Arc::new(PlaceholderEnvValidator),
-        Arc::new(FakePushSender::default()),
+        push_sender,
         dev_endpoints,
     ));
 

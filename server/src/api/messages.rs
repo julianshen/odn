@@ -9,6 +9,7 @@ use uuid::Uuid;
 use super::{ApiError, AppState, Json, auth::AuthenticatedUser};
 use crate::apns::PushOutcome;
 use crate::store::{self, Delivery, Message, NewMessage, TokenState};
+use crate::worker::reaper;
 
 /// Request body for [`send`] (spec §11 shape verbatim). `sent_at` is the
 /// CLIENT clock (RFC3339 on the wire, via `time::serde::rfc3339`); the
@@ -67,8 +68,12 @@ pub struct SendMessageResponse {
 ///
 /// Push outcomes update `deliveries.apns_status`
 /// (`'delivered'`/`'failed'`/`'unregistered'`); a failure NEVER deletes the
-/// delivery row (AC-DEL-2 relies on it). Marking the device itself `stale`
-/// on `Unregistered` is Task 6's reaper, deliberately not done here.
+/// delivery row (AC-DEL-2 relies on it). Each send runs through the Task 6
+/// retry policy inline ([`reaper::send_with_retries`] with
+/// `state.retry_policy` — transient failures are retried with backoff
+/// before the final outcome is recorded), and a final `Unregistered` retires
+/// the device to `stale` via the reaper ([`reaper::reap_unregistered`],
+/// spec §5.3 / AC-REG-4).
 pub async fn send(
     State(state): State<AppState>,
     user: AuthenticatedUser,
@@ -171,7 +176,27 @@ pub async fn send(
             delivered_at: None,
             read_at: None,
         };
-        let outcome = state.push_sender.send(&delivery, &message).await;
+        // Task 6 policy, inline in the handler path: transient failures are
+        // retried with backoff (zero delays in tests via AppState's
+        // retry_policy override); the outcome recorded below is the FINAL
+        // one after the cap.
+        let outcome = reaper::send_with_retries(
+            || state.push_sender.send(&delivery, &message),
+            &state.retry_policy,
+        )
+        .await;
+        if outcome == PushOutcome::Unregistered {
+            // Immediate-path reaping (spec §5.3, AC-REG-4): retire the dead
+            // token so future fan-out skips it. A reaping failure does not
+            // change the outcome — the next push would hit the same 410.
+            if let Err(err) = reaper::reap_unregistered(&state.pool, device_id).await {
+                tracing::error!(
+                    %device_id,
+                    error = %err,
+                    "could not mark device stale after Unregistered"
+                );
+            }
+        }
         let status = match &outcome {
             PushOutcome::Delivered => "delivered",
             PushOutcome::TemporaryFailure(detail) => {

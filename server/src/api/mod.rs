@@ -26,16 +26,25 @@ use sqlx::SqlitePool;
 
 use self::devices::TokenEnvValidator;
 use crate::apns::PushSender;
+use crate::worker::reaper::RetryPolicy;
 
 /// Shared application state: the SQLite pool plus the pluggable APNs
-/// token/environment validator (real APNs lookup lands in Task 6) and the
-/// push sender behind the message send path (real APNs sender lands in
-/// Task 6).
+/// token/environment validator (still the placeholder — the real APNs
+/// lookup builds on the Task 6 HTTP client in a later task), the push
+/// sender behind the message send path (wired in `main.rs`: the real
+/// `ApnsPushSender` when APNs is configured, else the fake), and the push
+/// retry policy the send path applies inline (Task 6,
+/// [`crate::worker::reaper`]).
 #[derive(Clone)]
 pub struct AppState {
     pub pool: SqlitePool,
     pub env_validator: Arc<dyn TokenEnvValidator>,
     pub push_sender: Arc<dyn PushSender>,
+    /// Backoff schedule for transient push failures, applied inline by the
+    /// send path ([`crate::worker::reaper::send_with_retries`]). Production
+    /// default; tests override with zero delays via
+    /// [`AppState::with_retry_policy`].
+    pub retry_policy: RetryPolicy,
     /// Runtime gate for the dev-only bootstrap endpoints
     /// (`POST /v1/dev/token`): those routes are registered ONLY when this
     /// is true. Off by default in production (see `main.rs` —
@@ -54,8 +63,16 @@ impl AppState {
             pool,
             env_validator,
             push_sender,
+            retry_policy: RetryPolicy::production(),
             dev_endpoints,
         }
+    }
+
+    /// Builder override for the push retry policy — the test seam that
+    /// makes retry tests instant and deterministic (zero-delay backoff).
+    pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
+        self.retry_policy = retry_policy;
+        self
     }
 }
 

@@ -342,3 +342,60 @@ async fn store_atomicity_failure_rolls_back() {
         "no deliveries row after rollback"
     );
 }
+
+/// Task 6 (spec §5.3, AC-REG-4) — `mark_device_stale` retires ONLY an
+/// `active` device to `stale`, is idempotent under repeated 410s, and never
+/// resurrects a `revoked` device (explicit sign-out, Task 3) nor deletes
+/// anything.
+#[tokio::test]
+async fn mark_device_stale_active_only_idempotent() {
+    let (pool, _dir) = temp_pool().await;
+    let user = Uuid::new_v4();
+    insert_user(&pool, user, "alice@example.com").await;
+    let device = Uuid::new_v4();
+    register_device(&pool, user, device, "token-a").await;
+
+    // active → stale: the transition is performed and reported.
+    assert!(
+        store::mark_device_stale(&pool, device)
+            .await
+            .expect("mark stale"),
+        "first call transitions active → stale"
+    );
+    let state: String = sqlx::query_scalar("SELECT token_state FROM devices WHERE device_id = ?")
+        .bind(device)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch token_state");
+    assert_eq!(state, "stale");
+
+    // Already stale → no-op, no transition reported (idempotent 410s).
+    assert!(
+        !store::mark_device_stale(&pool, device)
+            .await
+            .expect("mark stale again"),
+        "second call is a no-op"
+    );
+
+    // A revoked device stays revoked — a late 410 for its old token must not
+    // move an explicitly signed-out device back to stale.
+    let revoked = Uuid::new_v4();
+    register_device(&pool, user, revoked, "token-b").await;
+    sqlx::query("UPDATE devices SET token_state = 'revoked' WHERE device_id = ?")
+        .bind(revoked)
+        .execute(&pool)
+        .await
+        .expect("revoke device");
+    assert!(
+        !store::mark_device_stale(&pool, revoked)
+            .await
+            .expect("mark revoked device"),
+        "revoked devices are not transitioned"
+    );
+    let state: String = sqlx::query_scalar("SELECT token_state FROM devices WHERE device_id = ?")
+        .bind(revoked)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch token_state");
+    assert_eq!(state, "revoked", "revoked state is preserved");
+}

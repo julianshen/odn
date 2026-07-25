@@ -201,6 +201,32 @@ pub async fn upsert_device_binding(
     Ok(last_seen_seq)
 }
 
+/// Retire a device's APNs token after a `410 Unregistered` (spec §5.3,
+/// AC-REG-4, Task 6): `active` → `stale`. The transition is deliberately
+/// narrow — only an `active` row moves — so it is idempotent under repeated
+/// 410s and never resurrects a `revoked` device (explicit sign-out is
+/// terminal until re-registration). Nothing is deleted: the device's
+/// `deliveries` rows are retained for catch-up sync (AC-DEL-2).
+///
+/// Returns whether THIS call performed the transition (`false` when the
+/// device was already `stale`/`revoked` or does not exist), so callers can
+/// log the retirement exactly once. Read-modify-write race note: the single
+/// conditional UPDATE is atomic, so two concurrent 410s for the same device
+/// report the transition to exactly one caller.
+pub async fn mark_device_stale<'e, E>(executor: E, device_id: Uuid) -> Result<bool, sqlx::Error>
+where
+    E: sqlx::Executor<'e, Database = Sqlite>,
+{
+    let result = sqlx::query(
+        "UPDATE devices SET token_state = 'stale'
+         WHERE device_id = ? AND token_state = 'active'",
+    )
+    .bind(device_id)
+    .execute(executor)
+    .await?;
+    Ok(result.rows_affected() > 0)
+}
+
 /// Catch-up sync query (spec §4.3): deliveries for `device_id` with
 /// `seq > since_seq`, ascending by `seq`, capped at `limit` rows, each joined
 /// with its canonical message. Read-only: takes any executor.
