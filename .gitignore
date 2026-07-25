@@ -1,0 +1,22 @@
+# Rust
+target/
+
+# SQLite local databases
+*.db
+*.db-wal
+*.db-shm
+
+# macOS
+.DS_Store
+
+# Xcode
+*.xcuserstate
+xcuserdata/
+DerivedData/
+
+# Secrets (never commit — SPEC.md Boundaries)
+.env
+
+# tGD tooling symlinks (tooling artifacts, not project code — CONTEXT.md §Structure)
+.codegraph
+.understand-anything
