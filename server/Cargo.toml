@@ -20,7 +20,16 @@ uuid = { version = "1.24.0", features = ["v4", "serde"] }
 time = { version = "0.3.54", features = ["serde", "serde-well-known", "formatting"] }
 tracing = "0.1.44"
 tracing-subscriber = { version = "0.3.23", features = ["env-filter"] }
+# ES256 APNs provider JWTs (Task 5, spec §7.1). 11.0.0 is the latest stable
+# (docs.rs, verified 2026-07); `rust_crypto` selects the pure-Rust backend
+# (p256) so no C toolchain is needed; `use_pem` (default) parses the .p8.
+jsonwebtoken = { version = "11.0.0", features = ["rust_crypto"] }
+# HTTP client for the APNs HTTP/2 API (Task 5 smoke binary; Task 6 sender).
+reqwest = { version = "0.13.4", features = ["json"] }
 
 [dev-dependencies]
-reqwest = { version = "0.13.4", features = ["json"] }
 tempfile = "3.27.0"
+# Throwaway ES256 keys for apns_auth tests — generated per run, never
+# committed (SPEC Boundaries). Pinned to the same p256 jsonwebtoken uses.
+p256 = { version = "0.13.2", features = ["pkcs8"] }
+rand = "0.8"

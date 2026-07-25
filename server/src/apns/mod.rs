@@ -6,6 +6,10 @@
 //! per active-token delivery — so the entire send path is testable before a
 //! real APNs connection exists (PRD Risk #1 mitigation). [`FakePushSender`]
 //! is wired in `main.rs` for now; the real HTTP/2 sender lands in Task 6.
+//! ES256 provider-token authentication (the `authorization: bearer <jwt>`
+//! of spec §7.1) lives in [`auth`] (Task 5).
+
+pub mod auth;
 
 use std::future::Future;
 use std::pin::Pin;
