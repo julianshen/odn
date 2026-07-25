@@ -245,8 +245,10 @@ fn ac_5_2_jwt_refresh_and_redaction() {
 fn apns_smoke_reports_missing_env_and_exits_2() {
     let bin = env!("CARGO_BIN_EXE_apns_smoke");
 
-    // Nothing configured → all three variables named, exit 2.
+    // Nothing configured → all required variables named, exit 2.
     let out = Command::new(bin)
+        .env_remove("APNS_ENV")
+        .env_remove("APNS_TOPIC")
         .env_remove("APNS_KEY_PATH")
         .env_remove("APNS_KEY_ID")
         .env_remove("APNS_TEAM_ID")
@@ -258,7 +260,13 @@ fn apns_smoke_reports_missing_env_and_exits_2() {
         Some(2),
         "missing config must exit 2; stderr: {stderr}"
     );
-    for var in ["APNS_KEY_PATH", "APNS_KEY_ID", "APNS_TEAM_ID"] {
+    for var in [
+        "APNS_ENV",
+        "APNS_TOPIC",
+        "APNS_KEY_PATH",
+        "APNS_KEY_ID",
+        "APNS_TEAM_ID",
+    ] {
         assert!(
             stderr.contains(var),
             "stderr must name missing {var}: {stderr}"
@@ -267,6 +275,8 @@ fn apns_smoke_reports_missing_env_and_exits_2() {
 
     // Only APNS_KEY_PATH unset → it is named; the configured ones are not.
     let out = Command::new(bin)
+        .env("APNS_ENV", "sandbox")
+        .env("APNS_TOPIC", "com.example.imessage-replica")
         .env("APNS_KEY_ID", "SOMEKEYID")
         .env("APNS_TEAM_ID", "SOMETEAMID")
         .env_remove("APNS_KEY_PATH")

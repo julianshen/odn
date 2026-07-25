@@ -157,6 +157,16 @@ impl ApiError {
         }
     }
 
+    /// `409 {error:"registration_conflict"}` — the binding changed after
+    /// this request's optimistic pre-read and was not overwritten.
+    pub fn conflict(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::CONFLICT,
+            error: "registration_conflict",
+            detail: detail.into(),
+        }
+    }
+
     /// `400 {error:"env_mismatch"}` — APNs token/env mismatch (AC-SEC-4).
     pub fn env_mismatch(detail: impl Into<String>) -> Self {
         Self {

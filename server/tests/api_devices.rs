@@ -17,7 +17,7 @@ use std::sync::{
 use imessage_server::{
     api::{
         AppState,
-        devices::{TokenEnvError, TokenEnvValidator, TokenEnvVerdict},
+        devices::{ConfiguredEnvValidator, TokenEnvError, TokenEnvValidator, TokenEnvVerdict},
     },
     apns::FakePushSender,
     build_app_with_state, build_pool,
@@ -377,8 +377,8 @@ async fn registration_state_semantics_do_not_probe_or_reactivate_dead_tokens() {
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        1,
-        "unchanged active registration skips validation entirely"
+        2,
+        "configured environment validation runs before unchanged active fast path"
     );
 
     sqlx::query("UPDATE devices SET token_state = 'stale' WHERE device_id = ?")
@@ -392,8 +392,8 @@ async fn registration_state_semantics_do_not_probe_or_reactivate_dead_tokens() {
     assert_eq!(stale_body["error"], "invalid_apns_token");
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        1,
-        "unchanged stale token is rejected without validation"
+        3,
+        "unchanged stale token is rejected after configured environment validation"
     );
     let (_user, stored_token, token_state, _seq) = device_row(&srv.pool, device_id).await;
     assert_eq!(stored_token.as_deref(), Some("token-a"));
@@ -407,7 +407,7 @@ async fn registration_state_semantics_do_not_probe_or_reactivate_dead_tokens() {
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
+        4,
         "changed token is validated and reactivates the binding"
     );
     let generation: i64 =
@@ -432,6 +432,11 @@ async fn registration_state_semantics_do_not_probe_or_reactivate_dead_tokens() {
             .expect("revoked error body")["error"],
         "invalid_apns_token"
     );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        5,
+        "unchanged revoked token is checked by the configured validator"
+    );
     let revoked_state: String =
         sqlx::query_scalar("SELECT token_state FROM devices WHERE device_id = ?")
             .bind(device_id)
@@ -439,6 +444,47 @@ async fn registration_state_semantics_do_not_probe_or_reactivate_dead_tokens() {
             .await
             .expect("read revoked state");
     assert_eq!(revoked_state, "revoked");
+}
+
+/// The server-owned environment check runs before the unchanged-active fast
+/// path, even when the stored binding itself is otherwise unchanged.
+#[tokio::test]
+async fn configured_env_validator_runs_before_active_fast_path() {
+    let srv = spawn_test_server_with_validator(
+        Arc::new(ConfiguredEnvValidator::new(DeviceEnv::Production)),
+        true,
+    )
+    .await;
+    let (user_id, token) = issue_dev_token(srv.addr, "alice@example.com").await;
+    let device_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO devices
+           (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
+         VALUES (?, ?, ?, 'active', 'sandbox', ?, 6)",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .bind("sandbox-token-a")
+    .bind(time::OffsetDateTime::now_utc())
+    .execute(&srv.pool)
+    .await
+    .expect("insert active binding");
+
+    let response = register_device(srv.addr, &token, device_id, "sandbox-token-a", "sandbox").await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.expect("error body");
+    assert_eq!(body["error"], "env_mismatch");
+    let (stored_token, token_state, last_seen_seq): (String, String, i64) = sqlx::query_as(
+        "SELECT apns_token, token_state, last_seen_seq FROM devices WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .fetch_one(&srv.pool)
+    .await
+    .expect("read unchanged binding");
+    assert_eq!(
+        (stored_token, token_state, last_seen_seq),
+        ("sandbox-token-a".to_owned(), "active".to_owned(), 6)
+    );
 }
 
 /// The stored APNs environment is immutable after first registration.

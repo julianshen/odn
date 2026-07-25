@@ -11,7 +11,7 @@ use imessage_server::{
         build_client,
         sender::{ApnsPushSender, ENV_TOPIC},
     },
-    store::DeviceEnv,
+    parse_apns_env,
 };
 use tracing_subscriber::{EnvFilter, fmt};
 
@@ -24,17 +24,7 @@ fn topic_from_env() -> Option<String> {
     }
 }
 
-fn parse_apns_env(value: &str) -> Result<DeviceEnv, String> {
-    match value {
-        "sandbox" => Ok(DeviceEnv::Sandbox),
-        "production" => Ok(DeviceEnv::Production),
-        other => Err(format!(
-            "APNS_ENV must be exactly sandbox or production, got {other:?}"
-        )),
-    }
-}
-
-fn configured_env_from_env() -> Result<DeviceEnv, String> {
+fn configured_env_from_env() -> Result<imessage_server::store::DeviceEnv, String> {
     let value = std::env::var("APNS_ENV")
         .map_err(|_| "APNS_ENV is required and must be exactly sandbox or production".to_owned())?;
     parse_apns_env(&value)
@@ -123,6 +113,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use imessage_server::store::DeviceEnv;
 
     #[test]
     fn apns_env_parser_accepts_only_supported_values() {

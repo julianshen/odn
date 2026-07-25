@@ -121,21 +121,16 @@ pub struct RegisterResponse {
 }
 
 /// `POST /v1/devices/register` — create/update the device↔token binding.
-/// Idempotent on `device_id` (same conflict-update shape as
-/// [`store::upsert_device_binding`](crate::store::upsert_device_binding))
-/// and returns the device's current `last_seen_seq` so the client can
-/// immediately trigger a catch-up sync (spec §5.1).
+/// Registration is idempotent on `device_id`, while existing bindings use
+/// optimistic snapshot- and generation-checked writes so a delayed request
+/// cannot overwrite a newer token. It returns the device's current
+/// `last_seen_seq` so the client can immediately trigger a catch-up sync
+/// (spec §5.1).
 ///
-/// §11.1 checks, with ownership folded into the upsert so check-and-write
-/// is ONE atomic statement (a concurrent cross-user race resolves to
-/// 200-vs-403, never SQLITE_BUSY → 500):
-/// - ownership: the `ON CONFLICT` update carries
-///   `WHERE devices.user_id = excluded.user_id`, so a `device_id` already
-///   bound to a *different* user makes the statement a no-op; the
-///   in-transaction follow-up SELECT then rejects `403 {error:"forbidden"}`;
-/// - environment (AC-SEC-4): a token/env mismatch is rejected before the
-///   SQLite transaction with `400 {error:"env_mismatch"}`; no device row is
-///   created by a rejected registration.
+/// §11.1 ownership is checked before the server-owned environment validator;
+/// all APNs validation here is local configuration only. New-row conflicts
+/// never overwrite the winner, and stale existing snapshots return
+/// `409 {error:"registration_conflict"}`.
 pub async fn register(
     State(state): State<AppState>,
     user: AuthenticatedUser,
@@ -154,6 +149,8 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
 {
+    // This snapshot is the optimistic-write precondition. Every value that
+    // can change the binding is carried into the conditional UPDATE below.
     let existing: Option<Device> = sqlx::query_as(
         "SELECT device_id, user_id, apns_token, token_state, env,
                 last_registered_at, last_seen_seq, binding_generation
@@ -163,6 +160,9 @@ where
     .fetch_optional(&state.pool)
     .await
     .map_err(ApiError::internal)?;
+
+    // Ownership is checked before validation so a caller cannot learn anything
+    // about another user's binding through this endpoint.
     if existing
         .as_ref()
         .is_some_and(|device| device.user_id != user.0)
@@ -171,83 +171,12 @@ where
             "device_id is bound to a different user",
         ));
     }
-    if existing
-        .as_ref()
-        .is_some_and(|device| device.env != body.env)
-    {
-        return Err(ApiError::env_mismatch(
-            "device environment is immutable once registered",
-        ));
-    }
-    if existing.as_ref().is_some_and(|device| {
-        device.apns_token.as_deref() == Some(body.apns_token.as_str())
-            && device.token_state != TokenState::Active
-    }) {
-        return Err(ApiError::invalid_apns_token(
-            "APNs token is already stale or revoked",
-        ));
-    }
 
-    let apparently_unchanged_active = matches!(
-        existing.as_ref(),
-        Some(device)
-            if device.user_id == user.0
-                && device.apns_token.as_deref() == Some(body.apns_token.as_str())
-                && device.env == body.env
-                && device.token_state == TokenState::Active
-    );
     after_pre_read().await;
 
-    if apparently_unchanged_active {
-        // Re-check the unchanged binding atomically. This is a no-op update:
-        // it changes no state, while preventing a concurrent reaper from
-        // allowing an unchanged stale token to be reactivated.
-        let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
-        let fast_path = sqlx::query(
-            "UPDATE devices SET last_seen_seq = last_seen_seq
-             WHERE device_id = ? AND user_id = ? AND apns_token = ?
-               AND env = ? AND token_state = 'active'",
-        )
-        .bind(body.device_id)
-        .bind(user.0)
-        .bind(&body.apns_token)
-        .bind(body.env)
-        .execute(&mut *tx)
-        .await
-        .map_err(ApiError::internal)?;
-
-        if fast_path.rows_affected() == 1 {
-            let (last_seen_seq,): (i64,) =
-                sqlx::query_as("SELECT last_seen_seq FROM devices WHERE device_id = ?")
-                    .bind(body.device_id)
-                    .fetch_one(&mut *tx)
-                    .await
-                    .map_err(ApiError::internal)?;
-            tx.commit().await.map_err(ApiError::internal)?;
-            return Ok(Json(RegisterResponse { last_seen_seq }));
-        }
-        tx.rollback().await.map_err(ApiError::internal)?;
-
-        let current_state: Option<TokenState> = sqlx::query_scalar(
-            "SELECT token_state FROM devices
-             WHERE device_id = ? AND user_id = ? AND apns_token = ? AND env = ?",
-        )
-        .bind(body.device_id)
-        .bind(user.0)
-        .bind(&body.apns_token)
-        .bind(body.env)
-        .fetch_optional(&state.pool)
-        .await
-        .map_err(ApiError::internal)?;
-        if current_state.is_some_and(|state| state != TokenState::Active) {
-            return Err(ApiError::invalid_apns_token(
-                "APNs token is already stale or revoked",
-            ));
-        }
-    }
-
     // This is a local configuration check only. It never contacts APNs and
-    // must complete before any transaction can create or update a row.
+    // must run before every registration fast path, including unchanged
+    // active and unchanged stale/revoked tokens.
     match state
         .env_validator
         .validate(&body.apns_token, body.env)
@@ -267,46 +196,142 @@ where
         }
     }
 
+    if existing
+        .as_ref()
+        .is_some_and(|device| device.env != body.env)
+    {
+        return Err(ApiError::env_mismatch(
+            "device environment is immutable once registered",
+        ));
+    }
+
+    if existing.as_ref().is_some_and(|device| {
+        device.apns_token.as_deref() == Some(body.apns_token.as_str())
+            && device.token_state != TokenState::Active
+    }) {
+        return Err(ApiError::invalid_apns_token(
+            "APNs token is already stale or revoked",
+        ));
+    }
+
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
-    let result = sqlx::query(
-        "INSERT INTO devices
-           (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
-         VALUES (?, ?, ?, 'active', ?, ?, 0)
-         ON CONFLICT(device_id) DO UPDATE SET
-           apns_token = excluded.apns_token,
-           last_registered_at = excluded.last_registered_at,
-           token_state = 'active',
-           binding_generation = CASE
-             WHEN devices.apns_token IS NOT excluded.apns_token
-             THEN devices.binding_generation + 1
-             ELSE devices.binding_generation
-           END
-         WHERE devices.user_id = excluded.user_id",
-    )
-    .bind(body.device_id)
-    .bind(user.0)
-    .bind(&body.apns_token)
-    .bind(body.env)
-    .bind(OffsetDateTime::now_utc())
-    .execute(&mut *tx)
-    .await
-    .map_err(ApiError::internal)?;
+
+    let Some(device) = existing else {
+        // A concurrent insert wins without being overwritten. Only an active
+        // same-user binding that exactly satisfies this request is accepted as
+        // the winner; all other same-user outcomes are explicit conflicts.
+        let inserted = sqlx::query(
+            "INSERT INTO devices
+               (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
+             VALUES (?, ?, ?, 'active', ?, ?, 0)
+             ON CONFLICT(device_id) DO NOTHING",
+        )
+        .bind(body.device_id)
+        .bind(user.0)
+        .bind(&body.apns_token)
+        .bind(body.env)
+        .bind(OffsetDateTime::now_utc())
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?;
+
+        if inserted.rows_affected() == 0 {
+            let winner: Option<Device> = sqlx::query_as(
+                "SELECT device_id, user_id, apns_token, token_state, env,
+                        last_registered_at, last_seen_seq, binding_generation
+                 FROM devices WHERE device_id = ?",
+            )
+            .bind(body.device_id)
+            .fetch_optional(&mut *tx)
+            .await
+            .map_err(ApiError::internal)?;
+            match winner {
+                Some(winner) if winner.user_id != user.0 => {
+                    tx.rollback().await.map_err(ApiError::internal)?;
+                    return Err(ApiError::forbidden(
+                        "device_id is bound to a different user",
+                    ));
+                }
+                Some(winner)
+                    if winner.env == body.env
+                        && winner.apns_token.as_deref() == Some(body.apns_token.as_str())
+                        && winner.token_state == TokenState::Active =>
+                {
+                    let last_seen_seq = winner.last_seen_seq;
+                    tx.commit().await.map_err(ApiError::internal)?;
+                    return Ok(Json(RegisterResponse { last_seen_seq }));
+                }
+                Some(_) => {
+                    tx.rollback().await.map_err(ApiError::internal)?;
+                    return Err(ApiError::conflict(
+                        "registration raced with another binding",
+                    ));
+                }
+                None => {
+                    tx.rollback().await.map_err(ApiError::internal)?;
+                    return Err(ApiError::conflict(
+                        "registration raced with another binding",
+                    ));
+                }
+            }
+        }
+
+        tx.commit().await.map_err(ApiError::internal)?;
+        return Ok(Json(RegisterResponse { last_seen_seq: 0 }));
+    };
+
+    let same_active_token = device.user_id == user.0
+        && device.env == body.env
+        && device.apns_token.as_deref() == Some(body.apns_token.as_str())
+        && device.token_state == TokenState::Active;
+    let result = if same_active_token {
+        // Conditional no-op: a concurrent reaper/rotation invalidates the
+        // snapshot and must produce a conflict, never a stale success.
+        sqlx::query(
+            "UPDATE devices SET last_seen_seq = last_seen_seq
+             WHERE device_id = ? AND user_id = ? AND env = ?
+               AND apns_token IS ? AND token_state = ?
+               AND binding_generation = ?",
+        )
+        .bind(device.device_id)
+        .bind(device.user_id)
+        .bind(device.env)
+        .bind(&device.apns_token)
+        .bind(device.token_state)
+        .bind(device.binding_generation)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?
+    } else {
+        // Rotation/reactivation is guarded by every observed binding field.
+        // In particular, a delayed registration cannot overwrite a newer
+        // token that advanced binding_generation after this pre-read.
+        sqlx::query(
+            "UPDATE devices SET apns_token = ?, token_state = 'active',
+                    last_registered_at = ?,
+                    binding_generation = binding_generation + 1
+             WHERE device_id = ? AND user_id = ? AND env = ?
+               AND apns_token IS ? AND token_state = ?
+               AND binding_generation = ?",
+        )
+        .bind(&body.apns_token)
+        .bind(OffsetDateTime::now_utc())
+        .bind(device.device_id)
+        .bind(device.user_id)
+        .bind(device.env)
+        .bind(&device.apns_token)
+        .bind(device.token_state)
+        .bind(device.binding_generation)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?
+    };
 
     if result.rows_affected() == 0 {
-        let owner: Option<(Uuid,)> =
-            sqlx::query_as("SELECT user_id FROM devices WHERE device_id = ?")
-                .bind(body.device_id)
-                .fetch_optional(&mut *tx)
-                .await
-                .map_err(ApiError::internal)?;
-        return match owner {
-            Some((owner,)) if owner != user.0 => Err(ApiError::forbidden(
-                "device_id is bound to a different user",
-            )),
-            _ => Err(ApiError::internal(
-                "device upsert affected no rows but no conflicting owner exists",
-            )),
-        };
+        tx.rollback().await.map_err(ApiError::internal)?;
+        return Err(ApiError::conflict(
+            "registration snapshot is no longer current",
+        ));
     }
 
     let (last_seen_seq,): (i64,) =
@@ -434,6 +459,92 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_registration_snapshot_cannot_revert_newer_token() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("sqlite:{}", dir.path().join("test.db").display());
+        let pool = crate::build_pool(&url).await.expect("build_pool");
+        let user_id = Uuid::new_v4();
+        let device_id = Uuid::new_v4();
+        let state = AppState::new(
+            pool.clone(),
+            Arc::new(ConfiguredEnvValidator::new(DeviceEnv::Sandbox)),
+            Arc::new(FakePushSender::default()),
+            true,
+        );
+        sqlx::query("INSERT INTO users (user_id, handle, created_at) VALUES (?, ?, ?)")
+            .bind(user_id)
+            .bind("alice@example.com")
+            .bind(OffsetDateTime::now_utc())
+            .execute(&pool)
+            .await
+            .expect("insert user");
+        sqlx::query(
+            "INSERT INTO devices
+               (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
+             VALUES (?, ?, ?, 'active', 'sandbox', ?, 4)",
+        )
+        .bind(device_id)
+        .bind(user_id)
+        .bind("token-old")
+        .bind(OffsetDateTime::now_utc())
+        .execute(&pool)
+        .await
+        .expect("insert active device");
+
+        let (snapshot_ready_tx, snapshot_ready_rx) = tokio::sync::oneshot::channel();
+        let (winner_done_tx, winner_done_rx) = tokio::sync::oneshot::channel();
+        let stale_registration = register_inner(
+            &state,
+            AuthenticatedUser(user_id),
+            RegisterRequest {
+                device_id,
+                apns_token: "token-stale-snapshot".to_owned(),
+                env: DeviceEnv::Sandbox,
+            },
+            move || async move {
+                snapshot_ready_tx.send(()).expect("signal stale snapshot");
+                winner_done_rx.await.expect("winner registration");
+            },
+        );
+        let winner_state = state.clone();
+        let winner_registration = async move {
+            snapshot_ready_rx.await.expect("stale snapshot");
+            let result = register_inner(
+                &winner_state,
+                AuthenticatedUser(user_id),
+                RegisterRequest {
+                    device_id,
+                    apns_token: "token-newer".to_owned(),
+                    env: DeviceEnv::Sandbox,
+                },
+                || async {},
+            )
+            .await;
+            winner_done_tx.send(()).expect("signal winner registration");
+            result
+        };
+
+        let (stale_result, winner_result) = tokio::join!(stale_registration, winner_registration);
+        assert!(winner_result.is_ok(), "newer registration succeeds");
+        let error = match stale_result {
+            Ok(_) => panic!("stale registration conflicts"),
+            Err(error) => error,
+        };
+        assert_eq!(error.status, axum::http::StatusCode::CONFLICT);
+        assert_eq!(error.error, "registration_conflict");
+
+        let (token, generation): (String, i64) = sqlx::query_as(
+            "SELECT apns_token, binding_generation FROM devices WHERE device_id = ?",
+        )
+        .bind(device_id)
+        .fetch_one(&pool)
+        .await
+        .expect("fetch winning binding");
+        assert_eq!(token, "token-newer");
+        assert_eq!(generation, 1);
+    }
+
+    #[tokio::test]
     async fn reaper_transition_after_pre_read_rejects_unchanged_dead_token() {
         let dir = tempfile::tempdir().expect("tempdir");
         let url = format!("sqlite:{}", dir.path().join("test.db").display());
@@ -491,7 +602,7 @@ mod tests {
         .await;
 
         assert!(result.is_err(), "concurrent stale transition rejects token");
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
         let (token_state, last_seen_seq): (String, i64) =
             sqlx::query_as("SELECT token_state, last_seen_seq FROM devices WHERE device_id = ?")
                 .bind(device_id)

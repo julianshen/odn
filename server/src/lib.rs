@@ -15,6 +15,19 @@ pub mod apns;
 pub mod store;
 pub mod worker;
 
+/// Parse the server-owned APNs environment configuration. The same exact
+/// parser is used by the server and the manual smoke binary so they cannot
+/// silently disagree about supported values.
+pub fn parse_apns_env(value: &str) -> Result<store::DeviceEnv, String> {
+    match value {
+        "sandbox" => Ok(store::DeviceEnv::Sandbox),
+        "production" => Ok(store::DeviceEnv::Production),
+        other => Err(format!(
+            "APNS_ENV must be exactly sandbox or production, got {other:?}"
+        )),
+    }
+}
+
 /// Health check: `GET /healthz` → `200 OK` with `{"status":"ok"}`.
 async fn healthz() -> Json<Value> {
     Json(json!({ "status": "ok" }))
