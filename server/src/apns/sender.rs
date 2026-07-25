@@ -193,7 +193,14 @@ impl ApnsPushSender {
             .await
         {
             Ok(response) => response,
-            Err(err) => return PushOutcome::TemporaryFailure(format!("apns request: {err}")),
+            // §13: strip the URL (it embeds the device token) before the error
+            // reaches logs via the TemporaryFailure reason string.
+            Err(err) => {
+                return PushOutcome::TemporaryFailure(format!(
+                    "apns request: {}",
+                    err.without_url()
+                ));
+            }
         };
 
         let status = response.status();

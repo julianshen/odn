@@ -38,12 +38,13 @@ use axum::{
 use imessage_server::{
     api::{AppState, devices::PlaceholderEnvValidator},
     apns::{
+        PushOutcome, PushSender,
         auth::ApnsAuth,
         payload::{APNS_PAYLOAD_LIMIT, build_payload},
         sender::ApnsPushSender,
     },
     build_app_with_state, build_pool,
-    store::{Delivery, Message},
+    store::{self, Delivery, DeviceEnv, Message},
     worker::reaper::RetryPolicy,
 };
 use p256::SecretKey;
@@ -665,4 +666,74 @@ async fn ac_sec_4_env_routing_matches_device_env() {
     );
     assert_eq!(sandbox_stub.captured()[0].path, "/3/device/sandbox-token");
     assert_eq!(prod_stub.captured()[0].path, "/3/device/prod-token");
+}
+
+/// A transport error must not carry the APNs device token in its reason:
+/// reqwest includes request URLs in its `Display` output by default, while
+/// this path is logged by the retry worker (§13 key/token hygiene).
+#[tokio::test]
+async fn transport_failure_reason_redacts_device_token() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let pool = build_pool(&format!("sqlite:{}", dir.path().join("test.db").display()))
+        .await
+        .expect("build_pool");
+    let user_id = Uuid::new_v4();
+    let device_id = Uuid::new_v4();
+    let apns_token = "distinctive-device-token-that-must-not-leak";
+    sqlx::query("INSERT INTO users (user_id, handle, created_at) VALUES (?, ?, ?)")
+        .bind(user_id)
+        .bind("alice@example.com")
+        .bind(OffsetDateTime::now_utc())
+        .execute(&pool)
+        .await
+        .expect("insert user");
+    let mut tx = pool.begin().await.expect("begin transaction");
+    store::upsert_device_binding(&mut tx, user_id, device_id, apns_token, DeviceEnv::Sandbox)
+        .await
+        .expect("register device");
+    tx.commit().await.expect("commit device");
+
+    let auth = ApnsAuth::new(
+        generate_test_key_pem().as_bytes(),
+        TEST_KEY_ID,
+        TEST_TEAM_ID,
+    )
+    .expect("throwaway key parses");
+    // Port zero is a valid URL but never a connectable destination, so this
+    // induces a transport error without relying on a race-prone closed port.
+    let unavailable_base = "http://127.0.0.1:0";
+    let sender = ApnsPushSender::with_parts(
+        auth,
+        pool,
+        TEST_TOPIC,
+        reqwest::Client::new(),
+        unavailable_base,
+        unavailable_base,
+    );
+    let message_id = Uuid::new_v4();
+    let message = Message {
+        message_id,
+        conversation_id: Uuid::new_v4(),
+        sender_user_id: user_id,
+        body: "transport failure".to_owned(),
+        sent_at: OffsetDateTime::now_utc(),
+        received_at: OffsetDateTime::now_utc(),
+    };
+    let delivery = Delivery {
+        message_id,
+        recipient_device_id: device_id,
+        seq: 1,
+        apns_status: None,
+        delivered_at: None,
+        read_at: None,
+    };
+
+    let outcome = sender.send(&delivery, &message).await;
+    let PushOutcome::TemporaryFailure(reason) = outcome else {
+        panic!("expected transport failure, got {outcome:?}");
+    };
+    assert!(
+        !reason.contains(apns_token),
+        "device token leaked into transport error: {reason}"
+    );
 }
