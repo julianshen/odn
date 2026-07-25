@@ -26,15 +26,25 @@ targets:
       path: App/Info.plist
       properties:
         CFBundleDisplayName: iMessage Replica
+        SharedKeychainAccessGroup: $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain
         UILaunchScreen: {}
     entitlements:
       path: App/App.entitlements
       properties:
         com.apple.security.application-groups:
           - group.com.example.imessage-replica
+        com.apple.keychain-access-groups:
+          - $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain
+        aps-environment: $(APS_ENVIRONMENT)
     settings:
+      configs:
+        Debug:
+          APS_ENVIRONMENT: development
+        Release:
+          APS_ENVIRONMENT: production
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.imessage-replica
+        INFOPLIST_KEY_SharedKeychainAccessGroup: $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain
         INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
     dependencies:
       - target: Shared
@@ -49,6 +59,7 @@ targets:
       path: NotificationServiceExtension/Info.plist
       properties:
         CFBundleDisplayName: Notification Service Extension
+        SharedKeychainAccessGroup: $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain
         NSExtension:
           NSExtensionPointIdentifier: com.apple.usernotifications.service
           NSExtensionPrincipalClass: $(PRODUCT_MODULE_NAME).NotificationService
@@ -57,9 +68,12 @@ targets:
       properties:
         com.apple.security.application-groups:
           - group.com.example.imessage-replica
+        com.apple.keychain-access-groups:
+          - $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.example.imessage-replica.NotificationServiceExtension
+        INFOPLIST_KEY_SharedKeychainAccessGroup: $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain
         APPLICATION_EXTENSION_API_ONLY: YES
     dependencies:
       - target: Shared
@@ -91,6 +105,25 @@ targets:
       - target: Shared
       - package: GRDB
         product: GRDB
+  AppTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - path: AppTests
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.imessage-replica.AppTests
+        GENERATE_INFOPLIST_FILE: YES
+        TEST_HOST: $(BUILT_PRODUCTS_DIR)/App.app/App
+        BUNDLE_LOADER: $(TEST_HOST)
+    entitlements:
+      path: AppTests/AppTests.entitlements
+      properties:
+        com.apple.keychain-access-groups:
+          - $(AppIdentifierPrefix)com.example.imessage-replica.shared-keychain
+    dependencies:
+      - target: App
+      - target: Shared
   StorageProtectionTests:
     type: bundle.unit-test
     platform: macOS
@@ -134,3 +167,11 @@ schemes:
     test:
       targets:
         - name: StorageProtectionTests
+  AppTests:
+    build:
+      targets:
+        App: all
+        AppTests: test
+    test:
+      targets:
+        - name: AppTests
