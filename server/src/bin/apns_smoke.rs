@@ -25,7 +25,7 @@
 
 use std::process::ExitCode;
 
-use imessage_server::apns::auth::ApnsAuth;
+use imessage_server::apns::auth::{ApnsAuth, AuthError};
 
 /// APNs development environment (spec §7.2).
 const APNS_SANDBOX: &str = "https://api.sandbox.push.apple.com";
@@ -39,15 +39,22 @@ const INVALID_DEVICE_TOKEN: &str =
 async fn main() -> ExitCode {
     let auth = match ApnsAuth::from_env() {
         Ok(auth) => auth,
-        Err(err) => {
-            eprintln!("apns_smoke: configuration error: {err}");
+        Err(AuthError::MissingEnv(vars)) => {
+            eprintln!(
+                "apns_smoke: missing required APNs environment variables: {}",
+                vars.join(", ")
+            );
+            return ExitCode::from(2);
+        }
+        Err(_) => {
+            eprintln!("apns_smoke: APNs configuration is unavailable or invalid");
             return ExitCode::from(2);
         }
     };
     let jwt = match auth.provider_jwt() {
         Ok(jwt) => jwt,
-        Err(err) => {
-            eprintln!("apns_smoke: could not sign the provider JWT: {err}");
+        Err(_) => {
+            eprintln!("apns_smoke: could not sign the provider JWT");
             return ExitCode::from(2);
         }
     };
@@ -79,18 +86,14 @@ async fn main() -> ExitCode {
         .await
     {
         Ok(response) => response,
-        Err(err) => {
-            eprintln!("apns_smoke: request to {APNS_SANDBOX} failed: {err}");
+        Err(_) => {
+            eprintln!("apns_smoke: APNs request unavailable");
             return ExitCode::FAILURE;
         }
     };
 
     let status = response.status();
-    let body = response.text().await.unwrap_or_default();
     println!("APNs sandbox response: HTTP {status}");
-    if !body.is_empty() {
-        println!("response body: {body}");
-    }
 
     match status.as_u16() {
         400 | 410 => {

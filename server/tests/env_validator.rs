@@ -13,7 +13,7 @@ use axum::{
 };
 use imessage_server::{
     api::devices::{ApnsTokenEnvValidator, TokenEnvError, TokenEnvValidator, TokenEnvVerdict},
-    apns::auth::ApnsAuth,
+    apns::{ApnsProvider, auth::ApnsAuth, sender::ApnsPushSender},
     store::DeviceEnv,
 };
 use p256::SecretKey;
@@ -127,7 +127,7 @@ async fn routes_each_environment_to_its_configured_base_url() {
 }
 
 #[tokio::test]
-async fn sends_noop_background_probe_with_provider_auth() {
+async fn sends_silent_background_validation_probe_with_provider_auth() {
     let state = StubState {
         status: Arc::new(Mutex::new(StatusCode::OK)),
         ..StubState::default()
@@ -183,24 +183,40 @@ async fn sends_noop_background_probe_with_provider_auth() {
 }
 
 #[tokio::test]
-async fn maps_apns_token_reasons_to_mismatch() {
-    for (status, reason) in [
-        (StatusCode::BAD_REQUEST, "BadDeviceToken"),
-        (StatusCode::BAD_REQUEST, "DeviceTokenNotForTopic"),
-        (StatusCode::NOT_FOUND, "BadDeviceToken"),
-        (StatusCode::GONE, "Unregistered"),
+async fn distinguishes_apns_token_verdicts() {
+    for (reason, verdict) in [
+        ("DeviceTokenNotForTopic", TokenEnvVerdict::Mismatch),
+        ("BadDeviceToken", TokenEnvVerdict::InvalidToken),
+        ("Unregistered", TokenEnvVerdict::InvalidToken),
     ] {
         let state = StubState {
-            status: Arc::new(Mutex::new(status)),
+            status: Arc::new(Mutex::new(StatusCode::BAD_REQUEST)),
             reason: Arc::new(Mutex::new(Some(reason.to_owned()))),
             ..StubState::default()
         };
         let addr = spawn_stub(state).await;
         assert!(matches!(
             validate(&validator(addr), "probe-token", DeviceEnv::Sandbox).await,
-            Ok(TokenEnvVerdict::Mismatch)
+            Ok(actual) if actual == verdict
         ));
     }
+}
+
+#[tokio::test]
+async fn sender_and_validator_share_one_provider() {
+    let auth = Arc::new(auth());
+    let client = Arc::new(reqwest::Client::new());
+    let provider = Arc::new(ApnsProvider::new(auth, client));
+    let validator = ApnsTokenEnvValidator::with_provider(provider.clone(), TOPIC);
+    let sender = ApnsPushSender::with_provider(
+        provider.clone(),
+        sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("lazy pool"),
+        TOPIC,
+        "https://sandbox.example",
+        "https://production.example",
+    );
+
+    assert!(Arc::ptr_eq(&validator.provider(), &sender.provider()));
 }
 
 #[tokio::test]
@@ -227,15 +243,15 @@ async fn maps_auth_rate_limit_server_and_transport_failures_to_safe_errors() {
         auth(),
         TOPIC,
         reqwest::Client::new(),
-        "http://127.0.0.1:1/sandbox",
-        "http://127.0.0.1:1/production",
+        "http://127.0.0.1:0/sandbox",
+        "http://127.0.0.1:0/production",
     );
     let error = validate(&transport, "secret-token", DeviceEnv::Sandbox)
         .await
         .expect_err("closed local port is unavailable");
     let display = error.to_string();
     assert!(!display.contains("secret-token"));
-    assert!(!display.contains("127.0.0.1:1"));
+    assert!(!display.contains("127.0.0.1:0"));
 }
 
 #[tokio::test]

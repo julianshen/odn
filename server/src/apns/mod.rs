@@ -14,11 +14,47 @@ pub mod sender;
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use uuid::Uuid;
 
 use crate::store::{Delivery, Message};
+
+/// Bounds for all production APNs requests. The total timeout includes
+/// connection establishment, response headers, and response body reads.
+pub const APNS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+pub const APNS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Build the bounded HTTP client shared by APNs validation and delivery.
+pub fn build_client() -> Result<reqwest::Client, reqwest::Error> {
+    reqwest::Client::builder()
+        .connect_timeout(APNS_CONNECT_TIMEOUT)
+        .timeout(APNS_REQUEST_TIMEOUT)
+        .build()
+}
+
+/// Shared APNs authentication and HTTP client provider. Keeping this behind
+/// one `Arc` ensures sender and validator reuse the parsed key, JWT cache, and
+/// connection pool instead of loading or constructing them independently.
+pub struct ApnsProvider {
+    auth: Arc<auth::ApnsAuth>,
+    client: Arc<reqwest::Client>,
+}
+
+impl ApnsProvider {
+    pub fn new(auth: Arc<auth::ApnsAuth>, client: Arc<reqwest::Client>) -> Self {
+        Self { auth, client }
+    }
+
+    pub fn auth(&self) -> &Arc<auth::ApnsAuth> {
+        &self.auth
+    }
+
+    pub fn client(&self) -> &Arc<reqwest::Client> {
+        &self.client
+    }
+}
 
 /// Verdict of a single [`PushSender::send`] attempt for one delivery row.
 #[derive(Debug, Clone, PartialEq, Eq)]

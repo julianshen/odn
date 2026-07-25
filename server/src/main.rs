@@ -6,8 +6,9 @@ use imessage_server::{
         devices::{ApnsTokenEnvValidator, DevAllowAllEnvValidator, TokenEnvValidator},
     },
     apns::{
-        FakePushSender, PushSender,
+        ApnsProvider, FakePushSender, PushSender,
         auth::{ApnsAuth, ENV_KEY_ID, ENV_KEY_PATH, ENV_TEAM_ID},
+        build_client,
         sender::{ApnsPushSender, ENV_TOPIC},
     },
 };
@@ -45,31 +46,43 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         );
     }
 
-    // APNs is fail-closed by default. The fake sender and allow-all validator
-    // are available only for an explicit dev run with no Apple credentials.
+    // APNs is fail-closed by default. Explicit dev mode always uses the
+    // allow-all validator and fake sender, without loading production keys.
     let auth_configured = [ENV_KEY_PATH, ENV_KEY_ID, ENV_TEAM_ID]
         .into_iter()
         .all(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()));
     let topic = topic_from_env();
     let (env_validator, push_sender): (Arc<dyn TokenEnvValidator>, Arc<dyn PushSender>) =
-        if auth_configured && topic.is_some() {
-            let sender_auth = ApnsAuth::from_env()
-                .map_err(|_| "APNs provider authentication configuration is invalid")?;
-            let validator_auth = ApnsAuth::from_env()
-                .map_err(|_| "APNs provider authentication configuration is invalid")?;
-            let topic = topic.expect("checked present");
-            tracing::info!(%topic, "APNs configured; using provider validation and delivery");
-            (
-                Arc::new(ApnsTokenEnvValidator::new(validator_auth, topic.clone())),
-                Arc::new(ApnsPushSender::new(sender_auth, pool.clone(), topic)),
-            )
-        } else if dev_endpoints {
+        if dev_endpoints {
             tracing::warn!(
-                "APNs credentials unavailable; using dev-only token validation and fake delivery"
+                "dev APNs mode enabled; using allow-all token validation and fake delivery"
             );
             (
                 Arc::new(DevAllowAllEnvValidator),
                 Arc::new(FakePushSender::default()),
+            )
+        } else if auth_configured && topic.is_some() {
+            let auth = Arc::new(
+                ApnsAuth::from_env()
+                    .map_err(|_| "APNs provider authentication configuration is invalid")?,
+            );
+            let client =
+                Arc::new(build_client().map_err(|_| "could not build bounded APNs HTTP client")?);
+            let provider = Arc::new(ApnsProvider::new(auth, client));
+            let topic = topic.expect("checked present");
+            tracing::info!(%topic, "APNs configured; using provider validation and delivery");
+            (
+                Arc::new(ApnsTokenEnvValidator::with_provider(
+                    provider.clone(),
+                    topic.clone(),
+                )),
+                Arc::new(ApnsPushSender::with_provider(
+                    provider,
+                    pool.clone(),
+                    topic,
+                    imessage_server::apns::sender::DEFAULT_SANDBOX_BASE_URL,
+                    imessage_server::apns::sender::DEFAULT_PRODUCTION_BASE_URL,
+                )),
             )
         } else {
             return Err(

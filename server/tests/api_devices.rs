@@ -9,7 +9,10 @@
 use std::future::Future;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicUsize, Ordering},
+};
 
 use imessage_server::{
     api::{
@@ -58,6 +61,33 @@ impl TokenEnvValidator for StubEnvValidator {
             TokenEnvVerdict::Mismatch
         };
         Box::pin(async move { Ok(verdict) })
+    }
+}
+
+struct CountingEnvValidator {
+    calls: Arc<AtomicUsize>,
+}
+
+impl TokenEnvValidator for CountingEnvValidator {
+    fn validate<'a>(
+        &'a self,
+        _apns_token: &'a str,
+        _env: DeviceEnv,
+    ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(TokenEnvVerdict::Valid) })
+    }
+}
+
+struct InvalidTokenEnvValidator;
+
+impl TokenEnvValidator for InvalidTokenEnvValidator {
+    fn validate<'a>(
+        &'a self,
+        _apns_token: &'a str,
+        _env: DeviceEnv,
+    ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>> {
+        Box::pin(async { Ok(TokenEnvVerdict::InvalidToken) })
     }
 }
 
@@ -201,6 +231,33 @@ async fn registration_validator_unavailable_returns_503_without_device_row() {
     assert_eq!(device_count(&srv.pool).await, 0);
 }
 
+/// An APNs outage during token rotation leaves the existing binding intact.
+#[tokio::test]
+async fn registration_validator_unavailable_rolls_back_token_rotation() {
+    let srv = spawn_test_server_with_validator(Arc::new(UnavailableEnvValidator), true).await;
+    let (user_id, token) = issue_dev_token(srv.addr, "alice@example.com").await;
+    let device_id = Uuid::new_v4();
+    sqlx::query(
+        "INSERT INTO devices
+           (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
+         VALUES (?, ?, ?, 'active', 'sandbox', ?, 7)",
+    )
+    .bind(device_id)
+    .bind(user_id)
+    .bind("old-token")
+    .bind(time::OffsetDateTime::now_utc())
+    .execute(&srv.pool)
+    .await
+    .expect("insert existing binding");
+
+    let response = register_device(srv.addr, &token, device_id, "new-token", "sandbox").await;
+    assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
+    let row = device_row(&srv.pool, device_id).await;
+    assert_eq!(row.1.as_deref(), Some("old-token"));
+    assert_eq!(row.2, "active");
+    assert_eq!(row.3, 7);
+}
+
 /// AC-3.1 — Given an authenticated user with no device, when
 /// `POST /v1/devices/register` with `{device_id, apns_token, env:"sandbox"}`,
 /// then a `devices` row binds user_id↔device_id↔apns_token with
@@ -271,6 +328,68 @@ async fn ac_3_2_reregistration_idempotent() {
     assert_eq!(stored_token.as_deref(), Some("sandbox-token-a"));
     assert_eq!(token_state, "active");
     assert_eq!(last_seen_seq, 7, "seq state unchanged by re-registration");
+}
+
+/// Identical active re-registration skips the APNs validation probe, while
+/// a changed token still performs validation.
+#[tokio::test]
+async fn active_reregistration_suppresses_probe_but_token_change_revalidates() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let srv = spawn_test_server_with_validator(
+        Arc::new(CountingEnvValidator {
+            calls: calls.clone(),
+        }),
+        true,
+    )
+    .await;
+    let (_user_id, token) = issue_dev_token(srv.addr, "alice@example.com").await;
+    let device_id = Uuid::new_v4();
+
+    assert_eq!(
+        register_device(srv.addr, &token, device_id, "token-a", "sandbox")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        register_device(srv.addr, &token, device_id, "token-a", "sandbox")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "unchanged active binding skips probe"
+    );
+
+    assert_eq!(
+        register_device(srv.addr, &token, device_id, "token-b", "sandbox")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "changed token is revalidated"
+    );
+}
+
+/// Invalid APNs tokens are distinguished from an environment mismatch.
+#[tokio::test]
+async fn invalid_apns_token_returns_distinct_json_error() {
+    let srv = spawn_test_server_with_validator(Arc::new(InvalidTokenEnvValidator), true).await;
+    let (_user_id, token) = issue_dev_token(srv.addr, "alice@example.com").await;
+
+    let response =
+        register_device(srv.addr, &token, Uuid::new_v4(), "invalid-token", "sandbox").await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let body: Value = response.json().await.expect("error response body");
+    assert_eq!(body["error"], "invalid_apns_token");
+    assert_eq!(body["detail"], "APNs rejected the device token as invalid");
 }
 
 /// AC-3.3 — Given a sandbox APNs token, when registration is attempted with

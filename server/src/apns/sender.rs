@@ -42,7 +42,7 @@ use time::OffsetDateTime;
 
 use super::auth::ApnsAuth;
 use super::payload;
-use super::{PushOutcome, PushSender};
+use super::{ApnsProvider, PushOutcome, PushSender, build_client};
 use crate::store::{Delivery, DeviceEnv, Message};
 
 /// Environment variable holding the app's bundle id (§7.3 `apns-topic`).
@@ -65,9 +65,8 @@ pub const PUSH_EXPIRATION: Duration = Duration::from_secs(24 * 60 * 60);
 /// [`ApnsPushSender::new`] (or [`ApnsPushSender::with_parts`] in tests) and
 /// share as `Arc<dyn PushSender>`.
 pub struct ApnsPushSender {
-    /// One pooled client for the process lifetime (§7.2 connection reuse).
-    client: reqwest::Client,
-    auth: ApnsAuth,
+    /// Shared authentication and pooled client for the process lifetime.
+    provider: std::sync::Arc<ApnsProvider>,
     pool: SqlitePool,
     topic: String,
     sandbox_base_url: String,
@@ -85,14 +84,33 @@ impl ApnsPushSender {
     /// Production constructor: default APNs hosts and the default TLS
     /// client (HTTP/2 negotiated via ALPN — exactly what §7.2 requires).
     pub fn new(auth: ApnsAuth, pool: SqlitePool, topic: impl Into<String>) -> Self {
+        let client = build_client().expect("build bounded APNs HTTP client");
         Self::with_parts(
             auth,
             pool,
             topic,
-            reqwest::Client::new(),
+            client,
             DEFAULT_SANDBOX_BASE_URL,
             DEFAULT_PRODUCTION_BASE_URL,
         )
+    }
+
+    /// Shared production constructor used by `main`: the caller supplies the
+    /// one parsed auth object and bounded pooled client used by all APNs paths.
+    pub fn with_provider(
+        provider: std::sync::Arc<ApnsProvider>,
+        pool: SqlitePool,
+        topic: impl Into<String>,
+        sandbox_base_url: impl Into<String>,
+        production_base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            pool,
+            topic: topic.into(),
+            sandbox_base_url: sandbox_base_url.into(),
+            production_base_url: production_base_url.into(),
+        }
     }
 
     /// Full constructor — the documented TEST SEAM: inject a prebuilt
@@ -107,14 +125,21 @@ impl ApnsPushSender {
         sandbox_base_url: impl Into<String>,
         production_base_url: impl Into<String>,
     ) -> Self {
-        Self {
-            client,
-            auth,
+        Self::with_provider(
+            std::sync::Arc::new(ApnsProvider::new(
+                std::sync::Arc::new(auth),
+                std::sync::Arc::new(client),
+            )),
             pool,
-            topic: topic.into(),
-            sandbox_base_url: sandbox_base_url.into(),
-            production_base_url: production_base_url.into(),
-        }
+            topic,
+            sandbox_base_url,
+            production_base_url,
+        )
+    }
+
+    /// Shared-provider identity, exposed for wiring tests and diagnostics.
+    pub fn provider(&self) -> std::sync::Arc<ApnsProvider> {
+        self.provider.clone()
     }
 
     /// §7.2 / AC-SEC-4: the host matching the environment the token was
@@ -161,7 +186,7 @@ impl ApnsPushSender {
         delivery: &Delivery,
         message: &Message,
     ) -> PushOutcome {
-        let jwt = match self.auth.provider_jwt() {
+        let jwt = match self.provider.auth().provider_jwt() {
             Ok(jwt) => jwt,
             // Signing failures are local and transient-class (clock,
             // transient I/O): the row stays retryable.
@@ -176,7 +201,8 @@ impl ApnsPushSender {
         );
 
         let response = match self
-            .client
+            .provider
+            .client()
             .post(&url)
             .bearer_auth(jwt)
             .header("apns-topic", &self.topic)
@@ -213,22 +239,23 @@ impl ApnsPushSender {
             .json::<Value>()
             .await
             .ok()
-            .and_then(|body| body["reason"].as_str().map(str::to_owned))
-            .unwrap_or_else(|| status.canonical_reason().unwrap_or("unknown").to_owned());
-        map_error(status, &reason)
+            .and_then(|body| body["reason"].as_str().map(str::to_owned));
+        map_error(status, reason.as_deref())
     }
 }
 
 /// §7 response mapping: `Unregistered`/`BadDeviceToken` on
 /// `400`/`404`/`410` means the token is dead (terminal, reap it);
 /// everything else is transient (retry with backoff).
-fn map_error(status: StatusCode, reason: &str) -> PushOutcome {
+fn map_error(status: StatusCode, reason: Option<&str>) -> PushOutcome {
     let dead_token = matches!(status.as_u16(), 400 | 404 | 410)
-        && matches!(reason, "Unregistered" | "BadDeviceToken");
+        && matches!(reason, Some("Unregistered" | "BadDeviceToken"));
     if dead_token {
         PushOutcome::Unregistered
     } else {
-        PushOutcome::TemporaryFailure(format!("apns {status}: {reason}"))
+        // Do not copy APNs response content into logs or persisted failure
+        // details; only the status is safe to retain.
+        PushOutcome::TemporaryFailure(format!("apns request failed with HTTP {status}"))
     }
 }
 
@@ -266,7 +293,7 @@ mod tests {
             for reason in ["Unregistered", "BadDeviceToken"] {
                 let status = StatusCode::from_u16(status).expect("valid status");
                 assert_eq!(
-                    map_error(status, reason),
+                    map_error(status, Some(reason)),
                     PushOutcome::Unregistered,
                     "{status} {reason} retires the token"
                 );
@@ -274,12 +301,12 @@ mod tests {
         }
         // 410 with a non-token reason is NOT a reaping verdict.
         assert!(matches!(
-            map_error(StatusCode::GONE, "TopicDisallowed"),
+            map_error(StatusCode::GONE, Some("TopicDisallowed")),
             PushOutcome::TemporaryFailure(_)
         ));
         // 400 with a payload problem is transient (never silently dead).
         assert!(matches!(
-            map_error(StatusCode::BAD_REQUEST, "PayloadTooLarge"),
+            map_error(StatusCode::BAD_REQUEST, Some("PayloadTooLarge")),
             PushOutcome::TemporaryFailure(_)
         ));
         // 429 / 5xx / oddities: transient.
@@ -289,7 +316,7 @@ mod tests {
             (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
         ] {
             assert!(matches!(
-                map_error(status, reason),
+                map_error(status, Some(reason)),
                 PushOutcome::TemporaryFailure(_)
             ));
         }
@@ -307,8 +334,10 @@ mod tests {
             .to_string();
         let auth = ApnsAuth::new(pem.as_bytes(), "KEYID12345", "TEAMID1234").expect("auth");
         let sender = ApnsPushSender {
-            client: reqwest::Client::new(),
-            auth,
+            provider: std::sync::Arc::new(ApnsProvider::new(
+                std::sync::Arc::new(auth),
+                std::sync::Arc::new(reqwest::Client::new()),
+            )),
             pool: sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("lazy pool"),
             topic: "com.example.app".to_owned(),
             sandbox_base_url: "https://sandbox.example".to_owned(),

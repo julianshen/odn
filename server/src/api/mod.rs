@@ -166,6 +166,17 @@ impl ApiError {
         }
     }
 
+    /// `400 {error:"invalid_apns_token"}` — APNs rejected the token as
+    /// malformed, stale, or otherwise invalid. APNs cannot distinguish those
+    /// cases from a wrong-environment token in `BadDeviceToken`.
+    pub fn invalid_apns_token(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: "invalid_apns_token",
+            detail: detail.into(),
+        }
+    }
+
     /// `503 {error:"service_unavailable"}` — APNs token validation could
     /// not be completed; registration is not persisted.
     pub fn service_unavailable() -> Self {

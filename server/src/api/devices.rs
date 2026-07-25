@@ -15,17 +15,20 @@ use uuid::Uuid;
 use super::{ApiError, AppState, Json, auth::AuthenticatedUser};
 use crate::apns::auth::ApnsAuth;
 use crate::apns::sender::{DEFAULT_PRODUCTION_BASE_URL, DEFAULT_SANDBOX_BASE_URL};
-use crate::store::DeviceEnv;
+use crate::apns::{ApnsProvider, build_client};
+use crate::store::{Device, DeviceEnv, TokenState};
 
 /// Verdict of [`TokenEnvValidator::validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenEnvVerdict {
     /// The token belongs to the claimed APNs environment.
     Valid,
-    /// APNs rejected the token/topic for the claimed environment. This can
-    /// indicate a different environment, but `BadDeviceToken` may also mean
-    /// that the token is malformed or stale.
+    /// APNs rejected the token/topic for the claimed environment.
     Mismatch,
+    /// APNs rejected the token as malformed, stale, or otherwise invalid.
+    /// APNs cannot distinguish those cases from a wrong-environment token in
+    /// `BadDeviceToken`, so the API reports this conservatively as invalid.
+    InvalidToken,
 }
 
 /// Errors while asking APNs to validate a token/environment claim. The
@@ -69,13 +72,12 @@ pub trait TokenEnvValidator: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>>;
 }
 
-/// APNs-backed token/environment validator. A successful no-op background
-/// probe proves that the claimed environment can address the token/topic.
-/// `BadDeviceToken` can also mean a malformed or stale token, not only a
-/// wrong environment, so mismatch is necessarily a conservative verdict.
+/// APNs-backed token/environment validator. A successful silent validation
+/// probe uses a background push with `content-available:1`, priority 5, and
+/// expiration 0. APNs has no side-effect-free token lookup, so this probe can
+/// wake the app, so it has observable side effects.
 pub struct ApnsTokenEnvValidator {
-    client: reqwest::Client,
-    auth: ApnsAuth,
+    provider: std::sync::Arc<ApnsProvider>,
     topic: String,
     sandbox_base_url: String,
     production_base_url: String,
@@ -84,13 +86,39 @@ pub struct ApnsTokenEnvValidator {
 impl ApnsTokenEnvValidator {
     /// Construct a validator using Apple's sandbox and production hosts.
     pub fn new(auth: ApnsAuth, topic: impl Into<String>) -> Self {
+        let client = build_client().expect("build bounded APNs HTTP client");
         Self::with_parts(
             auth,
             topic,
-            reqwest::Client::new(),
+            client,
             DEFAULT_SANDBOX_BASE_URL,
             DEFAULT_PRODUCTION_BASE_URL,
         )
+    }
+
+    /// Shared production constructor used by `main`.
+    pub fn with_provider(provider: std::sync::Arc<ApnsProvider>, topic: impl Into<String>) -> Self {
+        Self::with_provider_and_bases(
+            provider,
+            topic,
+            DEFAULT_SANDBOX_BASE_URL,
+            DEFAULT_PRODUCTION_BASE_URL,
+        )
+    }
+
+    /// Shared-provider constructor with configurable endpoints for tests.
+    pub fn with_provider_and_bases(
+        provider: std::sync::Arc<ApnsProvider>,
+        topic: impl Into<String>,
+        sandbox_base_url: impl Into<String>,
+        production_base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            provider,
+            topic: topic.into(),
+            sandbox_base_url: sandbox_base_url.into().trim_end_matches('/').to_owned(),
+            production_base_url: production_base_url.into().trim_end_matches('/').to_owned(),
+        }
     }
 
     /// Full constructor and local-HTTP test seam.
@@ -101,13 +129,20 @@ impl ApnsTokenEnvValidator {
         sandbox_base_url: impl Into<String>,
         production_base_url: impl Into<String>,
     ) -> Self {
-        Self {
-            client,
-            auth,
-            topic: topic.into(),
-            sandbox_base_url: sandbox_base_url.into().trim_end_matches('/').to_owned(),
-            production_base_url: production_base_url.into().trim_end_matches('/').to_owned(),
-        }
+        Self::with_provider_and_bases(
+            std::sync::Arc::new(ApnsProvider::new(
+                std::sync::Arc::new(auth),
+                std::sync::Arc::new(client),
+            )),
+            topic,
+            sandbox_base_url,
+            production_base_url,
+        )
+    }
+
+    /// Shared-provider identity, exposed for wiring tests and diagnostics.
+    pub fn provider(&self) -> std::sync::Arc<ApnsProvider> {
+        self.provider.clone()
     }
 
     fn base_url_for(&self, env: DeviceEnv) -> &str {
@@ -123,12 +158,14 @@ impl ApnsTokenEnvValidator {
         env: DeviceEnv,
     ) -> Result<TokenEnvVerdict, TokenEnvError> {
         let jwt = self
-            .auth
+            .provider
+            .auth()
             .provider_jwt()
             .map_err(|_| TokenEnvError::Authentication)?;
         let url = format!("{}/3/device/{apns_token}", self.base_url_for(env));
         let response = self
-            .client
+            .provider
+            .client()
             .post(url)
             .bearer_auth(jwt)
             .header("apns-topic", &self.topic)
@@ -149,13 +186,12 @@ impl ApnsTokenEnvValidator {
             .json::<ApnsErrorResponse>()
             .await
             .map_err(|_| TokenEnvError::MalformedResponse)?;
-        if matches!(status.as_u16(), 400 | 404 | 410)
-            && matches!(
-                body.reason.as_str(),
-                "BadDeviceToken" | "DeviceTokenNotForTopic" | "Unregistered"
-            )
-        {
-            return Ok(TokenEnvVerdict::Mismatch);
+        if matches!(status.as_u16(), 400 | 404 | 410) {
+            return match body.reason.as_str() {
+                "DeviceTokenNotForTopic" => Ok(TokenEnvVerdict::Mismatch),
+                "BadDeviceToken" | "Unregistered" => Ok(TokenEnvVerdict::InvalidToken),
+                _ => Err(TokenEnvError::UnexpectedResponse(status)),
+            };
         }
         Err(TokenEnvError::UnexpectedResponse(status))
     }
@@ -225,19 +261,45 @@ pub async fn register(
     user: AuthenticatedUser,
     Json(body): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>, ApiError> {
-    // Validate before opening a transaction: APNs network I/O must not hold a
-    // SQLite transaction, and an unavailable provider must not create a row.
-    match state
-        .env_validator
-        .validate(&body.apns_token, body.env)
-        .await
-        .map_err(|_| ApiError::service_unavailable())?
-    {
-        TokenEnvVerdict::Valid => {}
-        TokenEnvVerdict::Mismatch => {
-            return Err(ApiError::env_mismatch(
-                "apns_token does not belong to the claimed APNs environment",
-            ));
+    // Read before opening a transaction. An unchanged active binding is
+    // already validated, so suppress only that redundant silent probe.
+    // Network I/O remains outside the transaction in every other case.
+    let existing: Option<Device> = sqlx::query_as(
+        "SELECT device_id, user_id, apns_token, token_state, env,
+                last_registered_at, last_seen_seq
+         FROM devices WHERE device_id = ?",
+    )
+    .bind(body.device_id)
+    .fetch_optional(&state.pool)
+    .await
+    .map_err(ApiError::internal)?;
+    let needs_validation = !matches!(
+        existing.as_ref(),
+        Some(device)
+            if device.user_id == user.0
+                && device.apns_token.as_deref() == Some(body.apns_token.as_str())
+                && device.env == body.env
+                && device.token_state == TokenState::Active
+    );
+
+    if needs_validation {
+        match state
+            .env_validator
+            .validate(&body.apns_token, body.env)
+            .await
+            .map_err(|_| ApiError::service_unavailable())?
+        {
+            TokenEnvVerdict::Valid => {}
+            TokenEnvVerdict::Mismatch => {
+                return Err(ApiError::env_mismatch(
+                    "apns_token does not belong to the claimed APNs environment",
+                ));
+            }
+            TokenEnvVerdict::InvalidToken => {
+                return Err(ApiError::invalid_apns_token(
+                    "APNs rejected the device token as invalid",
+                ));
+            }
         }
     }
 
