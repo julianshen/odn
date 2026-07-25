@@ -26,33 +26,86 @@ use crate::store::{Delivery, Message};
 pub const APNS_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 pub const APNS_REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Build the bounded HTTP client shared by APNs validation and delivery.
+/// §7.2 APNs hosts.
+pub const DEFAULT_SANDBOX_BASE_URL: &str = "https://api.sandbox.push.apple.com";
+pub const DEFAULT_PRODUCTION_BASE_URL: &str = "https://api.push.apple.com";
+
+/// Build the bounded HTTP client shared by APNs validation, delivery, and the
+/// manual smoke binary. The total timeout covers connection establishment,
+/// response headers, and response body reads.
 pub fn build_client() -> Result<reqwest::Client, reqwest::Error> {
+    build_client_with_timeouts(APNS_CONNECT_TIMEOUT, APNS_REQUEST_TIMEOUT)
+}
+
+fn build_client_with_timeouts(
+    connect_timeout: Duration,
+    request_timeout: Duration,
+) -> Result<reqwest::Client, reqwest::Error> {
     reqwest::Client::builder()
-        .connect_timeout(APNS_CONNECT_TIMEOUT)
-        .timeout(APNS_REQUEST_TIMEOUT)
+        .connect_timeout(connect_timeout)
+        .timeout(request_timeout)
         .build()
 }
 
-/// Shared APNs authentication and HTTP client provider. Keeping this behind
-/// one `Arc` ensures sender and validator reuse the parsed key, JWT cache, and
-/// connection pool instead of loading or constructing them independently.
+/// Shared APNs configuration and resources. Keeping this behind one `Arc`
+/// ensures sender and validator reuse the parsed key, JWT cache, connection
+/// pool, topic, and environment routing configuration.
 pub struct ApnsProvider {
     auth: Arc<auth::ApnsAuth>,
-    client: Arc<reqwest::Client>,
+    client: reqwest::Client,
+    topic: String,
+    sandbox_base_url: String,
+    production_base_url: String,
 }
 
 impl ApnsProvider {
-    pub fn new(auth: Arc<auth::ApnsAuth>, client: Arc<reqwest::Client>) -> Self {
-        Self { auth, client }
+    pub fn new(
+        auth: Arc<auth::ApnsAuth>,
+        client: reqwest::Client,
+        topic: impl Into<String>,
+        sandbox_base_url: impl Into<String>,
+        production_base_url: impl Into<String>,
+    ) -> Self {
+        Self {
+            auth,
+            client,
+            topic: topic.into(),
+            sandbox_base_url: sandbox_base_url.into().trim_end_matches('/').to_owned(),
+            production_base_url: production_base_url.into().trim_end_matches('/').to_owned(),
+        }
+    }
+
+    pub fn with_defaults(
+        auth: Arc<auth::ApnsAuth>,
+        client: reqwest::Client,
+        topic: impl Into<String>,
+    ) -> Self {
+        Self::new(
+            auth,
+            client,
+            topic,
+            DEFAULT_SANDBOX_BASE_URL,
+            DEFAULT_PRODUCTION_BASE_URL,
+        )
     }
 
     pub fn auth(&self) -> &Arc<auth::ApnsAuth> {
         &self.auth
     }
 
-    pub fn client(&self) -> &Arc<reqwest::Client> {
+    pub fn client(&self) -> &reqwest::Client {
         &self.client
+    }
+
+    pub fn topic(&self) -> &str {
+        &self.topic
+    }
+
+    pub fn base_url_for(&self, env: crate::store::DeviceEnv) -> &str {
+        match env {
+            crate::store::DeviceEnv::Sandbox => &self.sandbox_base_url,
+            crate::store::DeviceEnv::Production => &self.production_base_url,
+        }
     }
 }
 
@@ -114,5 +167,31 @@ impl PushSender for FakePushSender {
                 .push((delivery.message_id, delivery.seq));
             PushOutcome::Delivered
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn bounded_client_times_out_a_stalled_request() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind stalled server");
+        let address = listener.local_addr().expect("stalled server address");
+        tokio::spawn(async move {
+            let (_socket, _) = listener.accept().await.expect("accept request");
+            std::future::pending::<()>().await;
+        });
+
+        let client = build_client_with_timeouts(Duration::from_secs(1), Duration::from_millis(50))
+            .expect("build test client");
+        let error = client
+            .get(format!("http://{address}"))
+            .send()
+            .await
+            .expect_err("stalled request must hit the total timeout");
+        assert!(error.is_timeout(), "expected timeout error, got {error}");
     }
 }

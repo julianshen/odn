@@ -25,7 +25,10 @@
 
 use std::process::ExitCode;
 
-use imessage_server::apns::auth::{ApnsAuth, AuthError};
+use imessage_server::apns::{
+    auth::{ApnsAuth, AuthError},
+    build_client,
+};
 
 /// APNs development environment (spec §7.2).
 const APNS_SANDBOX: &str = "https://api.sandbox.push.apple.com";
@@ -59,10 +62,16 @@ async fn main() -> ExitCode {
         }
     };
 
-    // APNs speaks HTTP/2 over TLS negotiated via ALPN ("h2"); reqwest's
-    // default client does exactly that. (`http2_prior_knowledge` would be
-    // wrong — that is cleartext h2c, which APNs does not speak.)
-    let client = reqwest::Client::new();
+    // APNs speaks HTTP/2 over TLS negotiated via ALPN ("h2"); the shared
+    // bounded builder preserves that negotiation while preventing an
+    // indefinitely hanging smoke request.
+    let client = match build_client() {
+        Ok(client) => client,
+        Err(_) => {
+            eprintln!("apns_smoke: could not build bounded HTTP client");
+            return ExitCode::from(2);
+        }
+    };
     // The bundle id is provisioned by a human alongside the .p8 (Task 5);
     // until then any topic works for this smoke — a 400 proves auth either
     // way. Set APNS_TOPIC once the real App ID exists.

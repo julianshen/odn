@@ -66,23 +66,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ApnsAuth::from_env()
                     .map_err(|_| "APNs provider authentication configuration is invalid")?,
             );
-            let client =
-                Arc::new(build_client().map_err(|_| "could not build bounded APNs HTTP client")?);
-            let provider = Arc::new(ApnsProvider::new(auth, client));
+            let client = build_client().map_err(|_| "could not build bounded APNs HTTP client")?;
             let topic = topic.expect("checked present");
+            let provider = Arc::new(ApnsProvider::with_defaults(auth, client, topic.clone()));
             tracing::info!(%topic, "APNs configured; using provider validation and delivery");
             (
-                Arc::new(ApnsTokenEnvValidator::with_provider(
-                    provider.clone(),
-                    topic.clone(),
-                )),
-                Arc::new(ApnsPushSender::with_provider(
-                    provider,
-                    pool.clone(),
-                    topic,
-                    imessage_server::apns::sender::DEFAULT_SANDBOX_BASE_URL,
-                    imessage_server::apns::sender::DEFAULT_PRODUCTION_BASE_URL,
-                )),
+                Arc::new(ApnsTokenEnvValidator::with_provider(provider.clone())),
+                Arc::new(ApnsPushSender::with_provider(provider, pool.clone())),
             )
         } else {
             return Err(

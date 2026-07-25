@@ -365,6 +365,29 @@ async fn active_reregistration_suppresses_probe_but_token_change_revalidates() {
         "unchanged active binding skips probe"
     );
 
+    // A reaper can stale the binding after the preliminary read. The
+    // conditional fast path must observe that transition and force
+    // validation before reactivating the binding.
+    sqlx::query("UPDATE devices SET token_state = 'stale' WHERE device_id = ?")
+        .bind(device_id)
+        .execute(&srv.pool)
+        .await
+        .expect("mark device stale");
+    assert_eq!(
+        register_device(srv.addr, &token, device_id, "token-a", "sandbox")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        2,
+        "stale unchanged binding is validated before reactivation"
+    );
+    let (_user, stored_token, token_state, _seq) = device_row(&srv.pool, device_id).await;
+    assert_eq!(stored_token.as_deref(), Some("token-a"));
+    assert_eq!(token_state, "active", "validation precedes reactivation");
+
     assert_eq!(
         register_device(srv.addr, &token, device_id, "token-b", "sandbox")
             .await
@@ -373,7 +396,7 @@ async fn active_reregistration_suppresses_probe_but_token_change_revalidates() {
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
+        3,
         "changed token is revalidated"
     );
 }

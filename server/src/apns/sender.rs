@@ -43,14 +43,11 @@ use time::OffsetDateTime;
 use super::auth::ApnsAuth;
 use super::payload;
 use super::{ApnsProvider, PushOutcome, PushSender, build_client};
+pub use super::{DEFAULT_PRODUCTION_BASE_URL, DEFAULT_SANDBOX_BASE_URL};
 use crate::store::{Delivery, DeviceEnv, Message};
 
 /// Environment variable holding the app's bundle id (§7.3 `apns-topic`).
 pub const ENV_TOPIC: &str = "APNS_TOPIC";
-
-/// §7.2 hosts.
-pub const DEFAULT_SANDBOX_BASE_URL: &str = "https://api.sandbox.push.apple.com";
-pub const DEFAULT_PRODUCTION_BASE_URL: &str = "https://api.push.apple.com";
 
 /// `apns-expiration` horizon: every alert push is stored-and-forwarded by
 /// APNs until this long after send (§7.3 "set to a real deadline"). 24 h is
@@ -68,9 +65,6 @@ pub struct ApnsPushSender {
     /// Shared authentication and pooled client for the process lifetime.
     provider: std::sync::Arc<ApnsProvider>,
     pool: SqlitePool,
-    topic: String,
-    sandbox_base_url: String,
-    production_base_url: String,
 }
 
 /// The per-send target resolved from the store.
@@ -97,20 +91,8 @@ impl ApnsPushSender {
 
     /// Shared production constructor used by `main`: the caller supplies the
     /// one parsed auth object and bounded pooled client used by all APNs paths.
-    pub fn with_provider(
-        provider: std::sync::Arc<ApnsProvider>,
-        pool: SqlitePool,
-        topic: impl Into<String>,
-        sandbox_base_url: impl Into<String>,
-        production_base_url: impl Into<String>,
-    ) -> Self {
-        Self {
-            provider,
-            pool,
-            topic: topic.into(),
-            sandbox_base_url: sandbox_base_url.into(),
-            production_base_url: production_base_url.into(),
-        }
+    pub fn with_provider(provider: std::sync::Arc<ApnsProvider>, pool: SqlitePool) -> Self {
+        Self { provider, pool }
     }
 
     /// Full constructor — the documented TEST SEAM: inject a prebuilt
@@ -128,12 +110,12 @@ impl ApnsPushSender {
         Self::with_provider(
             std::sync::Arc::new(ApnsProvider::new(
                 std::sync::Arc::new(auth),
-                std::sync::Arc::new(client),
+                client,
+                topic,
+                sandbox_base_url,
+                production_base_url,
             )),
             pool,
-            topic,
-            sandbox_base_url,
-            production_base_url,
         )
     }
 
@@ -145,10 +127,7 @@ impl ApnsPushSender {
     /// §7.2 / AC-SEC-4: the host matching the environment the token was
     /// registered for.
     fn base_url_for(&self, env: DeviceEnv) -> &str {
-        match env {
-            DeviceEnv::Sandbox => &self.sandbox_base_url,
-            DeviceEnv::Production => &self.production_base_url,
-        }
+        self.provider.base_url_for(env)
     }
 
     /// Resolve the recipient device's token+env and the sender's handle in
@@ -205,7 +184,7 @@ impl ApnsPushSender {
             .client()
             .post(&url)
             .bearer_auth(jwt)
-            .header("apns-topic", &self.topic)
+            .header("apns-topic", self.provider.topic())
             .header("apns-push-type", "alert")
             .header("apns-priority", "10")
             // §10 backpressure: a burst in one conversation coalesces into
@@ -336,12 +315,12 @@ mod tests {
         let sender = ApnsPushSender {
             provider: std::sync::Arc::new(ApnsProvider::new(
                 std::sync::Arc::new(auth),
-                std::sync::Arc::new(reqwest::Client::new()),
+                reqwest::Client::new(),
+                "com.example.app",
+                "https://sandbox.example",
+                "https://prod.example",
             )),
             pool: sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("lazy pool"),
-            topic: "com.example.app".to_owned(),
-            sandbox_base_url: "https://sandbox.example".to_owned(),
-            production_base_url: "https://prod.example".to_owned(),
         };
         assert_eq!(
             sender.base_url_for(DeviceEnv::Sandbox),

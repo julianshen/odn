@@ -14,8 +14,9 @@ use uuid::Uuid;
 
 use super::{ApiError, AppState, Json, auth::AuthenticatedUser};
 use crate::apns::auth::ApnsAuth;
-use crate::apns::sender::{DEFAULT_PRODUCTION_BASE_URL, DEFAULT_SANDBOX_BASE_URL};
-use crate::apns::{ApnsProvider, build_client};
+use crate::apns::{
+    ApnsProvider, DEFAULT_PRODUCTION_BASE_URL, DEFAULT_SANDBOX_BASE_URL, build_client,
+};
 use crate::store::{Device, DeviceEnv, TokenState};
 
 /// Verdict of [`TokenEnvValidator::validate`].
@@ -78,9 +79,6 @@ pub trait TokenEnvValidator: Send + Sync {
 /// wake the app, so it has observable side effects.
 pub struct ApnsTokenEnvValidator {
     provider: std::sync::Arc<ApnsProvider>,
-    topic: String,
-    sandbox_base_url: String,
-    production_base_url: String,
 }
 
 impl ApnsTokenEnvValidator {
@@ -97,28 +95,8 @@ impl ApnsTokenEnvValidator {
     }
 
     /// Shared production constructor used by `main`.
-    pub fn with_provider(provider: std::sync::Arc<ApnsProvider>, topic: impl Into<String>) -> Self {
-        Self::with_provider_and_bases(
-            provider,
-            topic,
-            DEFAULT_SANDBOX_BASE_URL,
-            DEFAULT_PRODUCTION_BASE_URL,
-        )
-    }
-
-    /// Shared-provider constructor with configurable endpoints for tests.
-    pub fn with_provider_and_bases(
-        provider: std::sync::Arc<ApnsProvider>,
-        topic: impl Into<String>,
-        sandbox_base_url: impl Into<String>,
-        production_base_url: impl Into<String>,
-    ) -> Self {
-        Self {
-            provider,
-            topic: topic.into(),
-            sandbox_base_url: sandbox_base_url.into().trim_end_matches('/').to_owned(),
-            production_base_url: production_base_url.into().trim_end_matches('/').to_owned(),
-        }
+    pub fn with_provider(provider: std::sync::Arc<ApnsProvider>) -> Self {
+        Self { provider }
     }
 
     /// Full constructor and local-HTTP test seam.
@@ -129,15 +107,13 @@ impl ApnsTokenEnvValidator {
         sandbox_base_url: impl Into<String>,
         production_base_url: impl Into<String>,
     ) -> Self {
-        Self::with_provider_and_bases(
-            std::sync::Arc::new(ApnsProvider::new(
-                std::sync::Arc::new(auth),
-                std::sync::Arc::new(client),
-            )),
+        Self::with_provider(std::sync::Arc::new(ApnsProvider::new(
+            std::sync::Arc::new(auth),
+            client,
             topic,
             sandbox_base_url,
             production_base_url,
-        )
+        )))
     }
 
     /// Shared-provider identity, exposed for wiring tests and diagnostics.
@@ -146,10 +122,7 @@ impl ApnsTokenEnvValidator {
     }
 
     fn base_url_for(&self, env: DeviceEnv) -> &str {
-        match env {
-            DeviceEnv::Sandbox => &self.sandbox_base_url,
-            DeviceEnv::Production => &self.production_base_url,
-        }
+        self.provider.base_url_for(env)
     }
 
     async fn validate_request(
@@ -168,7 +141,7 @@ impl ApnsTokenEnvValidator {
             .client()
             .post(url)
             .bearer_auth(jwt)
-            .header("apns-topic", &self.topic)
+            .header("apns-topic", self.provider.topic())
             .header("apns-push-type", "background")
             .header("apns-priority", "5")
             .header("apns-expiration", "0")
@@ -261,9 +234,21 @@ pub async fn register(
     user: AuthenticatedUser,
     Json(body): Json<RegisterRequest>,
 ) -> Result<Json<RegisterResponse>, ApiError> {
-    // Read before opening a transaction. An unchanged active binding is
-    // already validated, so suppress only that redundant silent probe.
-    // Network I/O remains outside the transaction in every other case.
+    register_inner(&state, user, body, || async {}).await
+}
+
+async fn register_inner<F, Fut>(
+    state: &AppState,
+    user: AuthenticatedUser,
+    body: RegisterRequest,
+    after_pre_read: F,
+) -> Result<Json<RegisterResponse>, ApiError>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = ()>,
+{
+    // This pre-read only chooses the path. In particular, reject an already
+    // known cross-user binding before any APNs network I/O.
     let existing: Option<Device> = sqlx::query_as(
         "SELECT device_id, user_id, apns_token, token_state, env,
                 last_registered_at, last_seen_seq
@@ -273,7 +258,16 @@ pub async fn register(
     .fetch_optional(&state.pool)
     .await
     .map_err(ApiError::internal)?;
-    let needs_validation = !matches!(
+    if existing
+        .as_ref()
+        .is_some_and(|device| device.user_id != user.0)
+    {
+        return Err(ApiError::forbidden(
+            "device_id is bound to a different user",
+        ));
+    }
+
+    let apparently_unchanged_active = matches!(
         existing.as_ref(),
         Some(device)
             if device.user_id == user.0
@@ -281,25 +275,60 @@ pub async fn register(
                 && device.env == body.env
                 && device.token_state == TokenState::Active
     );
+    after_pre_read().await;
 
-    if needs_validation {
-        match state
-            .env_validator
-            .validate(&body.apns_token, body.env)
-            .await
-            .map_err(|_| ApiError::service_unavailable())?
-        {
-            TokenEnvVerdict::Valid => {}
-            TokenEnvVerdict::Mismatch => {
-                return Err(ApiError::env_mismatch(
-                    "apns_token does not belong to the claimed APNs environment",
-                ));
-            }
-            TokenEnvVerdict::InvalidToken => {
-                return Err(ApiError::invalid_apns_token(
-                    "APNs rejected the device token as invalid",
-                ));
-            }
+    if apparently_unchanged_active {
+        // Re-check the unchanged binding atomically. A reaper can transition
+        // the row to stale after the pre-read; the conditional UPDATE then
+        // affects zero rows and forces validation instead of resurrecting the
+        // stale token without an APNs probe. No network I/O is performed in
+        // this transaction.
+        let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
+        let fast_path = sqlx::query(
+            "UPDATE devices SET last_seen_seq = last_seen_seq
+             WHERE device_id = ? AND user_id = ? AND apns_token = ?
+               AND env = ? AND token_state = 'active'",
+        )
+        .bind(body.device_id)
+        .bind(user.0)
+        .bind(&body.apns_token)
+        .bind(body.env)
+        .execute(&mut *tx)
+        .await
+        .map_err(ApiError::internal)?;
+
+        if fast_path.rows_affected() == 1 {
+            let (last_seen_seq,): (i64,) =
+                sqlx::query_as("SELECT last_seen_seq FROM devices WHERE device_id = ?")
+                    .bind(body.device_id)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .map_err(ApiError::internal)?;
+            tx.commit().await.map_err(ApiError::internal)?;
+            return Ok(Json(RegisterResponse { last_seen_seq }));
+        }
+        tx.rollback().await.map_err(ApiError::internal)?;
+    }
+
+    // APNs validation is deliberately outside the transaction. A stale row,
+    // changed token, or new binding must be validated before the ownership-
+    // checked upsert below can reactivate or create it.
+    match state
+        .env_validator
+        .validate(&body.apns_token, body.env)
+        .await
+        .map_err(|_| ApiError::service_unavailable())?
+    {
+        TokenEnvVerdict::Valid => {}
+        TokenEnvVerdict::Mismatch => {
+            return Err(ApiError::env_mismatch(
+                "apns_token does not belong to the claimed APNs environment",
+            ));
+        }
+        TokenEnvVerdict::InvalidToken => {
+            return Err(ApiError::invalid_apns_token(
+                "APNs rejected the device token as invalid",
+            ));
         }
     }
 
@@ -435,4 +464,114 @@ pub async fn unregister(
     }
 
     Ok(Json(json!({})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::apns::FakePushSender;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct CountingValidator {
+        calls: Arc<AtomicUsize>,
+        pool: sqlx::SqlitePool,
+        device_id: Uuid,
+    }
+
+    impl TokenEnvValidator for CountingValidator {
+        fn validate<'a>(
+            &'a self,
+            _apns_token: &'a str,
+            _env: DeviceEnv,
+        ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>>
+        {
+            let calls = self.calls.clone();
+            let pool = self.pool.clone();
+            let device_id = self.device_id;
+            Box::pin(async move {
+                calls.fetch_add(1, Ordering::SeqCst);
+                let token_state: String =
+                    sqlx::query_scalar("SELECT token_state FROM devices WHERE device_id = ?")
+                        .bind(device_id)
+                        .fetch_one(&pool)
+                        .await
+                        .expect("read state during validation");
+                assert_eq!(token_state, "stale", "validation precedes reactivation");
+                Ok(TokenEnvVerdict::Valid)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn reaper_transition_after_pre_read_forces_validation_before_reactivation() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let url = format!("sqlite:{}", dir.path().join("test.db").display());
+        let pool = crate::build_pool(&url).await.expect("build_pool");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let user_id = Uuid::new_v4();
+        let device_id = Uuid::new_v4();
+        let state = AppState::new(
+            pool.clone(),
+            Arc::new(CountingValidator {
+                calls: calls.clone(),
+                pool: pool.clone(),
+                device_id,
+            }),
+            Arc::new(FakePushSender::default()),
+            true,
+        );
+        sqlx::query("INSERT INTO users (user_id, handle, created_at) VALUES (?, ?, ?)")
+            .bind(user_id)
+            .bind("alice@example.com")
+            .bind(OffsetDateTime::now_utc())
+            .execute(&pool)
+            .await
+            .expect("insert user");
+        sqlx::query(
+            "INSERT INTO devices
+               (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
+             VALUES (?, ?, ?, 'active', 'sandbox', ?, 9)",
+        )
+        .bind(device_id)
+        .bind(user_id)
+        .bind("token-a")
+        .bind(OffsetDateTime::now_utc())
+        .execute(&pool)
+        .await
+        .expect("insert active device");
+
+        let pool_for_hook = pool.clone();
+        let response = register_inner(
+            &state,
+            AuthenticatedUser(user_id),
+            RegisterRequest {
+                device_id,
+                apns_token: "token-a".to_owned(),
+                env: DeviceEnv::Sandbox,
+            },
+            move || async move {
+                sqlx::query("UPDATE devices SET token_state = 'stale' WHERE device_id = ?")
+                    .bind(device_id)
+                    .execute(&pool_for_hook)
+                    .await
+                    .expect("reaper transition");
+            },
+        )
+        .await
+        .expect("registration succeeds after validation");
+
+        assert_eq!(response.0.last_seen_seq, 9);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        let (token_state, last_seen_seq): (String, i64) =
+            sqlx::query_as("SELECT token_state, last_seen_seq FROM devices WHERE device_id = ?")
+                .bind(device_id)
+                .fetch_one(&pool)
+                .await
+                .expect("fetch device state");
+        assert_eq!(token_state, "active");
+        assert_eq!(last_seen_seq, 9);
+    }
 }

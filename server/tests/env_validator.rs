@@ -203,20 +203,25 @@ async fn distinguishes_apns_token_verdicts() {
 }
 
 #[tokio::test]
-async fn sender_and_validator_share_one_provider() {
-    let auth = Arc::new(auth());
-    let client = Arc::new(reqwest::Client::new());
-    let provider = Arc::new(ApnsProvider::new(auth, client));
-    let validator = ApnsTokenEnvValidator::with_provider(provider.clone(), TOPIC);
-    let sender = ApnsPushSender::with_provider(
-        provider.clone(),
-        sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("lazy pool"),
+async fn shared_provider_supplies_consistent_configuration() {
+    let provider = Arc::new(ApnsProvider::new(
+        Arc::new(auth()),
+        reqwest::Client::new(),
         TOPIC,
         "https://sandbox.example",
         "https://production.example",
+    ));
+    let validator = ApnsTokenEnvValidator::with_provider(provider.clone());
+    let sender = ApnsPushSender::with_provider(
+        provider,
+        sqlx::SqlitePool::connect_lazy("sqlite::memory:").expect("lazy pool"),
     );
 
-    assert!(Arc::ptr_eq(&validator.provider(), &sender.provider()));
+    assert_eq!(validator.provider().topic(), TOPIC);
+    assert_eq!(
+        sender.provider().base_url_for(DeviceEnv::Production),
+        "https://production.example"
+    );
 }
 
 #[tokio::test]
