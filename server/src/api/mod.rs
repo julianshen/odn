@@ -1,8 +1,11 @@
 //! HTTP API layer (spec §11): the bearer-authenticated v1 endpoints plus
-//! the dev-only token bootstrap (see [`auth`]).
+//! the dev-only token bootstrap (see [`auth`], registered only when the
+//! `dev_endpoints` gate is on).
 //!
 //! Errors use standard status codes with a `{error, detail}` JSON body —
-//! see [`ApiError`].
+//! see [`ApiError`]. The convention also covers request-body rejections:
+//! the module's own [`Json`] extractor maps axum's `JsonRejection` into an
+//! [`ApiError`] instead of axum's plain-text default.
 
 pub mod auth;
 pub mod devices;
@@ -10,11 +13,13 @@ pub mod devices;
 use std::sync::Arc;
 
 use axum::{
-    Json, Router,
+    Router,
+    extract::{FromRequest, Request, rejection::JsonRejection},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::post,
 };
+use serde::{Serialize, de::DeserializeOwned};
 use serde_json::json;
 use sqlx::SqlitePool;
 
@@ -26,26 +31,71 @@ use self::devices::TokenEnvValidator;
 pub struct AppState {
     pub pool: SqlitePool,
     pub env_validator: Arc<dyn TokenEnvValidator>,
+    /// Runtime gate for the dev-only bootstrap endpoints
+    /// (`POST /v1/dev/token`): those routes are registered ONLY when this
+    /// is true. Off by default in production (see `main.rs` —
+    /// `IMESSAGE_DEV_ENDPOINTS`); tests opt in explicitly.
+    pub dev_endpoints: bool,
 }
 
 impl AppState {
-    pub fn new(pool: SqlitePool, env_validator: Arc<dyn TokenEnvValidator>) -> Self {
+    pub fn new(
+        pool: SqlitePool,
+        env_validator: Arc<dyn TokenEnvValidator>,
+        dev_endpoints: bool,
+    ) -> Self {
         Self {
             pool,
             env_validator,
+            dev_endpoints,
         }
     }
 }
 
-/// The v1 API router (spec §11 paths plus the dev-only token route), with
-/// `state` attached.
+/// The v1 API router (spec §11 paths plus, when gated on, the dev-only
+/// token route), with `state` attached.
 pub fn router(state: AppState) -> Router {
-    Router::new()
+    let mut router = Router::new()
         .route("/v1/devices/register", post(devices::register))
         .route("/v1/devices/ack", post(devices::ack))
-        .route("/v1/devices/unregister", post(devices::unregister))
-        .route("/v1/dev/token", post(auth::dev_token))
-        .with_state(state)
+        .route("/v1/devices/unregister", post(devices::unregister));
+    if state.dev_endpoints {
+        // Dev-only bootstrap (see [`auth::dev_token`]): exists only when the
+        // operator opted in — it must never ship beyond dev.
+        router = router.route("/v1/dev/token", post(auth::dev_token));
+    }
+    router.with_state(state)
+}
+
+/// JSON request-body extractor (and response wrapper) that keeps the §11
+/// error convention: unlike `axum::Json`, extraction rejections — malformed
+/// JSON, a missing JSON content-type, an unknown enum value — are mapped
+/// into [`ApiError`]'s `{error, detail}` JSON body instead of axum's
+/// plain-text default. Every request body in this module is extracted
+/// through this newtype.
+pub struct Json<T>(pub T);
+
+impl<T> FromRequest<AppState> for Json<T>
+where
+    T: DeserializeOwned,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &AppState) -> Result<Self, Self::Rejection> {
+        match <axum::Json<T> as FromRequest<AppState>>::from_request(req, state).await {
+            Ok(axum::Json(value)) => Ok(Self(value)),
+            Err(rejection) => Err(ApiError::from_json_rejection(rejection)),
+        }
+    }
+}
+
+impl<T> IntoResponse for Json<T>
+where
+    T: Serialize,
+{
+    fn into_response(self) -> Response {
+        axum::Json(self.0).into_response()
+    }
 }
 
 /// Standard §11 error: a matching status code with a `{error, detail}` JSON
@@ -82,6 +132,53 @@ impl ApiError {
             status: StatusCode::BAD_REQUEST,
             error: "env_mismatch",
             detail: detail.into(),
+        }
+    }
+
+    /// `400 {error:"bad_request"}` — malformed request body (e.g. invalid
+    /// JSON syntax).
+    pub fn bad_request(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            error: "bad_request",
+            detail: detail.into(),
+        }
+    }
+
+    /// `415 {error:"unsupported_media_type"}` — request body wasn't
+    /// `application/json`.
+    pub fn unsupported_media_type(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            error: "unsupported_media_type",
+            detail: detail.into(),
+        }
+    }
+
+    /// `422 {error:"unprocessable_entity"}` — well-formed JSON that doesn't
+    /// fit the endpoint's schema (wrong field type, unknown enum value).
+    pub fn unprocessable_entity(detail: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::UNPROCESSABLE_ENTITY,
+            error: "unprocessable_entity",
+            detail: detail.into(),
+        }
+    }
+
+    /// Map an axum [`JsonRejection`] onto the §11 error shape, keeping
+    /// axum's status-code mapping (400 syntax / 415 content-type / 422
+    /// data) so only the body changes, never the status semantics.
+    fn from_json_rejection(rejection: JsonRejection) -> Self {
+        let status = rejection.status();
+        let detail = rejection.body_text();
+        match status {
+            StatusCode::UNSUPPORTED_MEDIA_TYPE => Self::unsupported_media_type(detail),
+            StatusCode::UNPROCESSABLE_ENTITY => Self::unprocessable_entity(detail),
+            _ => Self {
+                status,
+                error: "bad_request",
+                detail,
+            },
         }
     }
 

@@ -6,7 +6,6 @@
 //! row (migration `0002_auth_tokens.sql`).
 
 use axum::{
-    Json,
     extract::{FromRequestParts, State},
     http::{header, request::Parts},
 };
@@ -14,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{ApiError, AppState};
+use super::{ApiError, AppState, Json};
 
 /// Authenticated user id, resolved from the `Authorization: Bearer <token>`
 /// header against the persisted `auth_tokens` table. Rejects with
@@ -34,9 +33,16 @@ impl FromRequestParts<AppState> for AuthenticatedUser {
             .get(header::AUTHORIZATION)
             .and_then(|value| value.to_str().ok())
             .ok_or_else(|| ApiError::unauthorized("missing Authorization header"))?;
-        let token = authorization.strip_prefix("Bearer ").ok_or_else(|| {
-            ApiError::unauthorized("malformed Authorization header (expected `Bearer <token>`)")
-        })?;
+        // RFC 7235: the auth scheme is case-insensitive (`Bearer`, `bearer`,
+        // `BEARER`, ...).
+        let token = match authorization.split_once(' ') {
+            Some((scheme, token)) if scheme.eq_ignore_ascii_case("bearer") => token,
+            _ => {
+                return Err(ApiError::unauthorized(
+                    "malformed Authorization header (expected `Bearer <token>`)",
+                ));
+            }
+        };
 
         let row: Option<(Uuid,)> =
             sqlx::query_as("SELECT user_id FROM auth_tokens WHERE token = ?")
@@ -62,8 +68,9 @@ pub struct DevTokenResponse {
     pub token: String,
 }
 
-/// **DEV-ONLY — flagged for removal before release** (TASKS.md Risks table:
-/// "Dev-only token endpoint (Task 3) ships beyond dev").
+/// **DEV-ONLY — gated behind `AppState::dev_endpoints`, flagged for removal
+/// before release** (tracked in tGD TASKS.md (imessage-replica) Risks —
+/// dev-only, removal task planned).
 ///
 /// `POST /v1/dev/token` is a bootstrap extension that is NOT part of spec
 /// §11: it finds or creates the `users` row for `handle`, then issues and
@@ -76,25 +83,24 @@ pub async fn dev_token(
 ) -> Result<Json<DevTokenResponse>, ApiError> {
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
 
-    let existing: Option<(Uuid,)> = sqlx::query_as("SELECT user_id FROM users WHERE handle = ?")
+    // Find-or-create the user atomically: two concurrent calls for the same
+    // handle both succeed (one INSERT wins, the other is a no-op) instead
+    // of losing a UNIQUE(handle) race → 500.
+    sqlx::query(
+        "INSERT INTO users (user_id, handle, created_at) VALUES (?, ?, ?)
+         ON CONFLICT(handle) DO NOTHING",
+    )
+    .bind(Uuid::new_v4())
+    .bind(&body.handle)
+    .bind(OffsetDateTime::now_utc())
+    .execute(&mut *tx)
+    .await
+    .map_err(ApiError::internal)?;
+    let (user_id,): (Uuid,) = sqlx::query_as("SELECT user_id FROM users WHERE handle = ?")
         .bind(&body.handle)
-        .fetch_optional(&mut *tx)
+        .fetch_one(&mut *tx)
         .await
         .map_err(ApiError::internal)?;
-    let user_id = match existing {
-        Some((user_id,)) => user_id,
-        None => {
-            let user_id = Uuid::new_v4();
-            sqlx::query("INSERT INTO users (user_id, handle, created_at) VALUES (?, ?, ?)")
-                .bind(user_id)
-                .bind(&body.handle)
-                .bind(OffsetDateTime::now_utc())
-                .execute(&mut *tx)
-                .await
-                .map_err(ApiError::internal)?;
-            user_id
-        }
-    };
 
     let token = Uuid::new_v4().to_string();
     sqlx::query("INSERT INTO auth_tokens (token, user_id, created_at) VALUES (?, ?, ?)")

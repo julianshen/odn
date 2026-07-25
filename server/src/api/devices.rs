@@ -2,13 +2,14 @@
 //! shapes verbatim, §11.1 per-call ownership check + env-mismatch
 //! rejection).
 
-use axum::{Json, extract::State};
+use axum::extract::State;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{ApiError, AppState, auth::AuthenticatedUser};
-use crate::store::{self, DeviceEnv};
+use super::{ApiError, AppState, Json, auth::AuthenticatedUser};
+use crate::store::DeviceEnv;
 
 /// Verdict of [`TokenEnvValidator::validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,15 +61,21 @@ pub struct RegisterResponse {
 }
 
 /// `POST /v1/devices/register` — create/update the device↔token binding.
-/// Idempotent on `device_id` (via [`store::upsert_device_binding`]) and
-/// returns the device's current `last_seen_seq` so the client can
+/// Idempotent on `device_id` (same conflict-update shape as
+/// [`store::upsert_device_binding`](crate::store::upsert_device_binding))
+/// and returns the device's current `last_seen_seq` so the client can
 /// immediately trigger a catch-up sync (spec §5.1).
 ///
-/// §11.1 checks, in order:
-/// - ownership: a `device_id` already bound to a *different* user is
-///   rejected `403 {error:"forbidden"}`;
+/// §11.1 checks, with ownership folded into the upsert so check-and-write
+/// is ONE atomic statement (a concurrent cross-user race resolves to
+/// 200-vs-403, never SQLITE_BUSY → 500):
+/// - ownership: the `ON CONFLICT` update carries
+///   `WHERE devices.user_id = excluded.user_id`, so a `device_id` already
+///   bound to a *different* user makes the statement a no-op; the
+///   in-transaction follow-up SELECT then rejects `403 {error:"forbidden"}`;
 /// - environment (AC-SEC-4): a token/env mismatch is rejected
-///   `400 {error:"env_mismatch"}` and NO device row is created.
+///   `400 {error:"env_mismatch"}` and the upsert is rolled back — no
+///   device row survives a rejected registration.
 pub async fn register(
     State(state): State<AppState>,
     user: AuthenticatedUser,
@@ -76,32 +83,69 @@ pub async fn register(
 ) -> Result<Json<RegisterResponse>, ApiError> {
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
 
-    // §11.1 ownership: once a device_id is bound to a user, only that user
-    // may (re-)register it.
-    let existing: Option<(Uuid,)> =
-        sqlx::query_as("SELECT user_id FROM devices WHERE device_id = ?")
-            .bind(body.device_id)
-            .fetch_optional(&mut *tx)
-            .await
-            .map_err(ApiError::internal)?;
-    if let Some((owner,)) = existing
-        && owner != user.0
-    {
-        return Err(ApiError::forbidden(
-            "device_id is bound to a different user",
-        ));
+    // §11.1 ownership, folded into the upsert: the conflict update lands
+    // only when the existing row belongs to this user, so the check and the
+    // write cannot be split by a concurrent registration. The upsert is the
+    // transaction's first statement (no prior read holds a SHARED lock), so
+    // a contender waits on busy_timeout instead of hitting a lock-upgrade
+    // deadlock → SQLITE_BUSY.
+    let result = sqlx::query(
+        "INSERT INTO devices
+           (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
+         VALUES (?, ?, ?, 'active', ?, ?, 0)
+         ON CONFLICT(device_id) DO UPDATE SET
+           apns_token = excluded.apns_token,
+           last_registered_at = excluded.last_registered_at,
+           token_state = 'active'
+         WHERE devices.user_id = excluded.user_id",
+    )
+    .bind(body.device_id)
+    .bind(user.0)
+    .bind(&body.apns_token)
+    .bind(body.env)
+    .bind(OffsetDateTime::now_utc())
+    .execute(&mut *tx)
+    .await
+    .map_err(ApiError::internal)?;
+
+    if result.rows_affected() == 0 {
+        // The statement was a no-op: a row with this device_id exists but
+        // the WHERE clause rejected the update, i.e. it belongs to a
+        // different user. Disambiguate (in the same tx) to return 403.
+        let owner: Option<(Uuid,)> =
+            sqlx::query_as("SELECT user_id FROM devices WHERE device_id = ?")
+                .bind(body.device_id)
+                .fetch_optional(&mut *tx)
+                .await
+                .map_err(ApiError::internal)?;
+        return match owner {
+            Some((owner,)) if owner != user.0 => Err(ApiError::forbidden(
+                "device_id is bound to a different user",
+            )),
+            // Unreachable under SQLite's transaction isolation (the row the
+            // upsert conflicted with cannot vanish mid-tx) — fail safe.
+            _ => Err(ApiError::internal(
+                "device upsert affected no rows but no conflicting owner exists",
+            )),
+        };
     }
 
-    // AC-SEC-4 / §11.1: reject a token/env mismatch early, before any row
-    // exists. Returning here drops `tx`, rolling back — nothing was written.
+    // AC-SEC-4 / §11.1: reject a token/env mismatch before committing.
+    // Returning here drops `tx`, rolling the upsert back — no device row
+    // survives a rejected registration.
+    //
+    // TODO(Task 6): move validation before pool.begin() when validator
+    // becomes async (network I/O must not run inside the tx).
     if state.env_validator.validate(&body.apns_token, body.env) == TokenEnvVerdict::Mismatch {
         return Err(ApiError::env_mismatch(
             "apns_token does not belong to the claimed APNs environment",
         ));
     }
 
-    let last_seen_seq =
-        store::upsert_device_binding(&mut tx, user.0, body.device_id, &body.apns_token, body.env)
+    let (last_seen_seq,): (i64,) =
+        sqlx::query_as("SELECT last_seen_seq FROM devices WHERE device_id = ?")
+            .bind(body.device_id)
+            .fetch_one(&mut *tx)
             .await
             .map_err(ApiError::internal)?;
     tx.commit().await.map_err(ApiError::internal)?;

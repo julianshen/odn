@@ -160,6 +160,9 @@ pub async fn insert_message_with_deliveries(
 /// `last_registered_at` in place and flips `token_state` back to `'active'`
 /// (a `stale` device with a fresh token is alive again, spec §5.3). It never
 /// touches `last_seen_seq`, so the device's seq history survives rotation.
+/// `env` is deliberately fixed at first registration and never rewritten by
+/// re-registration (spec §11.1 env-mismatch semantics — intentional,
+/// WON'T FIX).
 ///
 /// Returns the device's current `last_seen_seq` so the caller can trigger an
 /// immediate catch-up sync (spec §5.1).

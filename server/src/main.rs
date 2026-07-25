@@ -16,9 +16,20 @@ async fn main() {
         .expect("build sqlite pool (sqlite:./data.db)");
     tracing::info!("database ready (sqlite:./data.db)");
 
+    // Dev-only bootstrap endpoints (`POST /v1/dev/token`) are OFF by
+    // default; set IMESSAGE_DEV_ENDPOINTS=1 to enable them. The endpoint
+    // hands a bearer token to anyone who asks — never enable beyond dev.
+    let dev_endpoints = std::env::var("IMESSAGE_DEV_ENDPOINTS").as_deref() == Ok("1");
+    if dev_endpoints {
+        tracing::warn!(
+            "dev endpoints enabled (IMESSAGE_DEV_ENDPOINTS=1): /v1/dev/token is exposed"
+        );
+    }
+
     let app = imessage_server::build_app_with_state(AppState::new(
         pool,
         Arc::new(PlaceholderEnvValidator),
+        dev_endpoints,
     ));
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:3000")
