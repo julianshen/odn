@@ -227,7 +227,7 @@ async fn registration_validator_unavailable_returns_503_without_device_row() {
     assert_eq!(response.status(), reqwest::StatusCode::SERVICE_UNAVAILABLE);
     let body: Value = response.json().await.expect("error response body");
     assert_eq!(body["error"], "service_unavailable");
-    assert_eq!(body["detail"], "APNs token validation unavailable");
+    assert_eq!(body["detail"], "APNs environment validation unavailable");
     assert_eq!(device_count(&srv.pool).await, 0);
 }
 
@@ -302,6 +302,13 @@ async fn ac_3_2_reregistration_idempotent() {
 
     let resp = register_device(srv.addr, &token, device_id, "sandbox-token-a", "sandbox").await;
     assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    let before_same_registration: (String, i64) = sqlx::query_as(
+        "SELECT last_registered_at, binding_generation FROM devices WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .fetch_one(&srv.pool)
+    .await
+    .expect("read initial registration state");
 
     // Give the device observable seq state that re-registration must not
     // disturb: the client has acknowledged up to seq 7.
@@ -328,12 +335,21 @@ async fn ac_3_2_reregistration_idempotent() {
     assert_eq!(stored_token.as_deref(), Some("sandbox-token-a"));
     assert_eq!(token_state, "active");
     assert_eq!(last_seen_seq, 7, "seq state unchanged by re-registration");
+    let after_same_registration: (String, i64) = sqlx::query_as(
+        "SELECT last_registered_at, binding_generation FROM devices WHERE device_id = ?",
+    )
+    .bind(device_id)
+    .fetch_one(&srv.pool)
+    .await
+    .expect("read unchanged registration state");
+    assert_eq!(after_same_registration, before_same_registration);
 }
 
-/// Identical active re-registration skips the APNs validation probe, while
-/// a changed token still performs validation.
+/// Active same-token re-registration performs only the local configured
+/// environment check; stale same-token re-registration is rejected, while a
+/// changed token can reactivate the binding.
 #[tokio::test]
-async fn active_reregistration_suppresses_probe_but_token_change_revalidates() {
+async fn registration_state_semantics_do_not_probe_or_reactivate_dead_tokens() {
     let calls = Arc::new(AtomicUsize::new(0));
     let srv = spawn_test_server_with_validator(
         Arc::new(CountingEnvValidator {
@@ -362,31 +378,26 @@ async fn active_reregistration_suppresses_probe_but_token_change_revalidates() {
     assert_eq!(
         calls.load(Ordering::SeqCst),
         1,
-        "unchanged active binding skips probe"
+        "unchanged active registration skips validation entirely"
     );
 
-    // A reaper can stale the binding after the preliminary read. The
-    // conditional fast path must observe that transition and force
-    // validation before reactivating the binding.
     sqlx::query("UPDATE devices SET token_state = 'stale' WHERE device_id = ?")
         .bind(device_id)
         .execute(&srv.pool)
         .await
         .expect("mark device stale");
-    assert_eq!(
-        register_device(srv.addr, &token, device_id, "token-a", "sandbox")
-            .await
-            .status(),
-        reqwest::StatusCode::OK
-    );
+    let stale_response = register_device(srv.addr, &token, device_id, "token-a", "sandbox").await;
+    assert_eq!(stale_response.status(), reqwest::StatusCode::BAD_REQUEST);
+    let stale_body: Value = stale_response.json().await.expect("stale error body");
+    assert_eq!(stale_body["error"], "invalid_apns_token");
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        2,
-        "stale unchanged binding is validated before reactivation"
+        1,
+        "unchanged stale token is rejected without validation"
     );
     let (_user, stored_token, token_state, _seq) = device_row(&srv.pool, device_id).await;
     assert_eq!(stored_token.as_deref(), Some("token-a"));
-    assert_eq!(token_state, "active", "validation precedes reactivation");
+    assert_eq!(token_state, "stale", "dead token is not reactivated");
 
     assert_eq!(
         register_device(srv.addr, &token, device_id, "token-b", "sandbox")
@@ -396,9 +407,68 @@ async fn active_reregistration_suppresses_probe_but_token_change_revalidates() {
     );
     assert_eq!(
         calls.load(Ordering::SeqCst),
-        3,
-        "changed token is revalidated"
+        2,
+        "changed token is validated and reactivates the binding"
     );
+    let generation: i64 =
+        sqlx::query_scalar("SELECT binding_generation FROM devices WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_one(&srv.pool)
+            .await
+            .expect("read binding generation");
+    assert_eq!(generation, 1, "token rotation advances generation once");
+
+    sqlx::query("UPDATE devices SET token_state = 'revoked' WHERE device_id = ?")
+        .bind(device_id)
+        .execute(&srv.pool)
+        .await
+        .expect("revoke device");
+    let revoked_response = register_device(srv.addr, &token, device_id, "token-b", "sandbox").await;
+    assert_eq!(revoked_response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        revoked_response
+            .json::<Value>()
+            .await
+            .expect("revoked error body")["error"],
+        "invalid_apns_token"
+    );
+    let revoked_state: String =
+        sqlx::query_scalar("SELECT token_state FROM devices WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_one(&srv.pool)
+            .await
+            .expect("read revoked state");
+    assert_eq!(revoked_state, "revoked");
+}
+
+/// The stored APNs environment is immutable after first registration.
+#[tokio::test]
+async fn registration_rejects_environment_change_without_mutating_binding() {
+    let srv = spawn_test_server().await;
+    let (_user_id, token) = issue_dev_token(srv.addr, "alice@example.com").await;
+    let device_id = Uuid::new_v4();
+
+    assert_eq!(
+        register_device(srv.addr, &token, device_id, "sandbox-token-a", "sandbox")
+            .await
+            .status(),
+        reqwest::StatusCode::OK
+    );
+    let response =
+        register_device(srv.addr, &token, device_id, "sandbox-token-b", "production").await;
+    assert_eq!(response.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.json::<Value>().await.expect("error body")["error"],
+        "env_mismatch"
+    );
+
+    let row: (String, String) =
+        sqlx::query_as("SELECT apns_token, env FROM devices WHERE device_id = ?")
+            .bind(device_id)
+            .fetch_one(&srv.pool)
+            .await
+            .expect("read immutable binding");
+    assert_eq!(row, ("sandbox-token-a".to_owned(), "sandbox".to_owned()));
 }
 
 /// Invalid APNs tokens are distinguished from an environment mismatch.

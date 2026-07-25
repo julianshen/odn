@@ -71,6 +71,7 @@ pub struct ApnsPushSender {
 struct PushTarget {
     apns_token: String,
     env: DeviceEnv,
+    binding_generation: i64,
     sender_handle: String,
 }
 
@@ -138,8 +139,8 @@ impl ApnsPushSender {
         delivery: &Delivery,
         message: &Message,
     ) -> Result<Option<PushTarget>, sqlx::Error> {
-        let row: Option<(Option<String>, DeviceEnv, String)> = sqlx::query_as(
-            "SELECT d.apns_token, d.env, u.handle
+        let row: Option<(Option<String>, DeviceEnv, i64, String)> = sqlx::query_as(
+            "SELECT d.apns_token, d.env, d.binding_generation, u.handle
              FROM devices d
              JOIN users u ON u.user_id = ?
              WHERE d.device_id = ?",
@@ -148,13 +149,16 @@ impl ApnsPushSender {
         .bind(delivery.recipient_device_id)
         .fetch_optional(&self.pool)
         .await?;
-        Ok(row.and_then(|(apns_token, env, sender_handle)| {
-            apns_token.map(|apns_token| PushTarget {
-                apns_token,
-                env,
-                sender_handle,
-            })
-        }))
+        Ok(
+            row.and_then(|(apns_token, env, binding_generation, sender_handle)| {
+                apns_token.map(|apns_token| PushTarget {
+                    apns_token,
+                    env,
+                    binding_generation,
+                    sender_handle,
+                })
+            }),
+        )
     }
 
     /// One HTTP attempt (called once per [`PushSender::send`] — retries
@@ -219,18 +223,18 @@ impl ApnsPushSender {
             .await
             .ok()
             .and_then(|body| body["reason"].as_str().map(str::to_owned));
-        map_error(status, reason.as_deref())
+        map_error(status, reason.as_deref(), target.binding_generation)
     }
 }
 
 /// §7 response mapping: `Unregistered`/`BadDeviceToken` on
 /// `400`/`404`/`410` means the token is dead (terminal, reap it);
 /// everything else is transient (retry with backoff).
-fn map_error(status: StatusCode, reason: Option<&str>) -> PushOutcome {
+fn map_error(status: StatusCode, reason: Option<&str>, generation: i64) -> PushOutcome {
     let dead_token = matches!(status.as_u16(), 400 | 404 | 410)
         && matches!(reason, Some("Unregistered" | "BadDeviceToken"));
     if dead_token {
-        PushOutcome::Unregistered
+        PushOutcome::Unregistered { generation }
     } else {
         // Do not copy APNs response content into logs or persisted failure
         // details; only the status is safe to retain.
@@ -272,20 +276,20 @@ mod tests {
             for reason in ["Unregistered", "BadDeviceToken"] {
                 let status = StatusCode::from_u16(status).expect("valid status");
                 assert_eq!(
-                    map_error(status, Some(reason)),
-                    PushOutcome::Unregistered,
+                    map_error(status, Some(reason), 7),
+                    PushOutcome::Unregistered { generation: 7 },
                     "{status} {reason} retires the token"
                 );
             }
         }
         // 410 with a non-token reason is NOT a reaping verdict.
         assert!(matches!(
-            map_error(StatusCode::GONE, Some("TopicDisallowed")),
+            map_error(StatusCode::GONE, Some("TopicDisallowed"), 7),
             PushOutcome::TemporaryFailure(_)
         ));
         // 400 with a payload problem is transient (never silently dead).
         assert!(matches!(
-            map_error(StatusCode::BAD_REQUEST, Some("PayloadTooLarge")),
+            map_error(StatusCode::BAD_REQUEST, Some("PayloadTooLarge"), 7),
             PushOutcome::TemporaryFailure(_)
         ));
         // 429 / 5xx / oddities: transient.
@@ -295,7 +299,7 @@ mod tests {
             (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
         ] {
             assert!(matches!(
-                map_error(status, Some(reason)),
+                map_error(status, Some(reason), 7),
                 PushOutcome::TemporaryFailure(_)
             ));
         }

@@ -118,11 +118,10 @@ pub enum PushOutcome {
     /// delivery row must be retained (AC-DEL-2) — catch-up sync is the
     /// correctness backstop regardless.
     TemporaryFailure(String),
-    /// APNs reported the token dead (`410 Unregistered`): the delivery row
-    /// is retained (AC-REG-4) and the Task 6 reaper
-    /// ([`crate::worker::reaper::reap_unregistered`]) marks the device
-    /// `stale`.
-    Unregistered,
+    /// APNs reported the token dead. The generation identifies the token
+    /// observed by the sender, so a delayed response cannot stale a newer
+    /// token binding.
+    Unregistered { generation: i64 },
 }
 
 /// Sends one persisted delivery to its device via APNs.

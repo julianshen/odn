@@ -143,8 +143,8 @@ pub async fn send(
     // THEN push (§6 step 4): read the committed delivery rows back (joined
     // with the device token state) so the push path provably works from
     // persisted state, and push only the active-token ones.
-    let committed: Vec<(Uuid, i64, TokenState)> = sqlx::query_as(
-        "SELECT d.recipient_device_id, d.seq, dev.token_state
+    let committed: Vec<(Uuid, i64, TokenState, i64)> = sqlx::query_as(
+        "SELECT d.recipient_device_id, d.seq, dev.token_state, dev.binding_generation
          FROM deliveries d
          JOIN devices dev ON dev.device_id = d.recipient_device_id
          WHERE d.message_id = ?",
@@ -163,7 +163,7 @@ pub async fn send(
         received_at,
     };
 
-    for (device_id, seq, token_state) in committed {
+    for (device_id, seq, token_state, _binding_generation) in committed {
         if token_state != TokenState::Active {
             // Stale/revoked: the row waits for catch-up sync (AC-4.3).
             continue;
@@ -185,11 +185,10 @@ pub async fn send(
             &state.retry_policy,
         )
         .await;
-        if outcome == PushOutcome::Unregistered {
-            // Immediate-path reaping (spec §5.3, AC-REG-4): retire the dead
-            // token so future fan-out skips it. A reaping failure does not
-            // change the outcome — the next push would hit the same 410.
-            if let Err(err) = reaper::reap_unregistered(&state.pool, device_id).await {
+        if let PushOutcome::Unregistered { generation } = &outcome {
+            // Retire only the generation observed by APNs. A delayed 410 for
+            // an older token must not stale a replacement registration.
+            if let Err(err) = reaper::reap_unregistered(&state.pool, device_id, *generation).await {
                 tracing::error!(
                     %device_id,
                     error = %err,
@@ -208,7 +207,7 @@ pub async fn send(
                 );
                 "failed"
             }
-            PushOutcome::Unregistered => "unregistered",
+            PushOutcome::Unregistered { .. } => "unregistered",
         };
         // Record the outcome — never delete the row on failure (AC-DEL-2).
         sqlx::query(

@@ -6,44 +6,33 @@ use std::future::Future;
 use std::pin::Pin;
 
 use axum::extract::State;
-use reqwest::StatusCode as ReqwestStatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{ApiError, AppState, Json, auth::AuthenticatedUser};
-use crate::apns::auth::ApnsAuth;
-use crate::apns::{
-    ApnsProvider, DEFAULT_PRODUCTION_BASE_URL, DEFAULT_SANDBOX_BASE_URL, build_client,
-};
 use crate::store::{Device, DeviceEnv, TokenState};
 
 /// Verdict of [`TokenEnvValidator::validate`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenEnvVerdict {
-    /// The token belongs to the claimed APNs environment.
+    /// The requested environment matches the server configuration.
     Valid,
-    /// APNs rejected the token/topic for the claimed environment.
+    /// The requested environment is not the server-configured environment.
     Mismatch,
-    /// APNs rejected the token as malformed, stale, or otherwise invalid.
-    /// APNs cannot distinguish those cases from a wrong-environment token in
-    /// `BadDeviceToken`, so the API reports this conservatively as invalid.
+    /// A send-time APNs response established that the token is unusable.
     InvalidToken,
 }
 
-/// Errors while asking APNs to validate a token/environment claim. The
-/// variants deliberately do not retain response bodies or request URLs.
+/// Errors retained for the dyn-safe validator seam used by tests and dev
+/// wiring. Production registration does not contact APNs and therefore never
+/// constructs a network error.
 #[derive(Debug)]
 pub enum TokenEnvError {
-    /// The provider JWT could not be created.
     Authentication,
-    /// The request could not be completed. The reqwest error has had its URL
-    /// removed before it is retained, because the URL contains the token.
     Request(reqwest::Error),
-    /// APNs returned a status/reason combination that is not a token mismatch.
-    UnexpectedResponse(ReqwestStatusCode),
-    /// APNs returned a response body that could not be decoded safely.
+    UnexpectedResponse(reqwest::StatusCode),
     MalformedResponse,
 }
 
@@ -62,9 +51,8 @@ impl std::fmt::Display for TokenEnvError {
 
 impl std::error::Error for TokenEnvError {}
 
-/// Checks that an APNs device token really belongs to the environment the
-/// client claims (spec §11.1, AC-SEC-4). APNs has no token-environment lookup
-/// endpoint, so implementations probe the claimed provider environment.
+/// Async dyn-safe seam retained for test validators and explicit dev wiring.
+/// The production implementation is [`ConfiguredEnvValidator`].
 pub trait TokenEnvValidator: Send + Sync {
     fn validate<'a>(
         &'a self,
@@ -73,116 +61,35 @@ pub trait TokenEnvValidator: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>>;
 }
 
-/// APNs-backed token/environment validator. A successful silent validation
-/// probe uses a background push with `content-available:1`, priority 5, and
-/// expiration 0. APNs has no side-effect-free token lookup, so this probe can
-/// wake the app, so it has observable side effects.
-pub struct ApnsTokenEnvValidator {
-    provider: std::sync::Arc<ApnsProvider>,
+/// Server-owned APNs environment validator. It only compares the request to
+/// `APNS_ENV`; APNs token validity is learned when a push is sent.
+pub struct ConfiguredEnvValidator {
+    configured_env: DeviceEnv,
 }
 
-impl ApnsTokenEnvValidator {
-    /// Construct a validator using Apple's sandbox and production hosts.
-    pub fn new(auth: ApnsAuth, topic: impl Into<String>) -> Self {
-        let client = build_client().expect("build bounded APNs HTTP client");
-        Self::with_parts(
-            auth,
-            topic,
-            client,
-            DEFAULT_SANDBOX_BASE_URL,
-            DEFAULT_PRODUCTION_BASE_URL,
-        )
+impl ConfiguredEnvValidator {
+    pub fn new(configured_env: DeviceEnv) -> Self {
+        Self { configured_env }
     }
 
-    /// Shared production constructor used by `main`.
-    pub fn with_provider(provider: std::sync::Arc<ApnsProvider>) -> Self {
-        Self { provider }
-    }
-
-    /// Full constructor and local-HTTP test seam.
-    pub fn with_parts(
-        auth: ApnsAuth,
-        topic: impl Into<String>,
-        client: reqwest::Client,
-        sandbox_base_url: impl Into<String>,
-        production_base_url: impl Into<String>,
-    ) -> Self {
-        Self::with_provider(std::sync::Arc::new(ApnsProvider::new(
-            std::sync::Arc::new(auth),
-            client,
-            topic,
-            sandbox_base_url,
-            production_base_url,
-        )))
-    }
-
-    /// Shared-provider identity, exposed for wiring tests and diagnostics.
-    pub fn provider(&self) -> std::sync::Arc<ApnsProvider> {
-        self.provider.clone()
-    }
-
-    fn base_url_for(&self, env: DeviceEnv) -> &str {
-        self.provider.base_url_for(env)
-    }
-
-    async fn validate_request(
-        &self,
-        apns_token: &str,
-        env: DeviceEnv,
-    ) -> Result<TokenEnvVerdict, TokenEnvError> {
-        let jwt = self
-            .provider
-            .auth()
-            .provider_jwt()
-            .map_err(|_| TokenEnvError::Authentication)?;
-        let url = format!("{}/3/device/{apns_token}", self.base_url_for(env));
-        let response = self
-            .provider
-            .client()
-            .post(url)
-            .bearer_auth(jwt)
-            .header("apns-topic", self.provider.topic())
-            .header("apns-push-type", "background")
-            .header("apns-priority", "5")
-            .header("apns-expiration", "0")
-            .json(&json!({"aps": {"content-available": 1}}))
-            .send()
-            .await
-            .map_err(|err| TokenEnvError::Request(err.without_url()))?;
-
-        if response.status() == ReqwestStatusCode::OK {
-            return Ok(TokenEnvVerdict::Valid);
-        }
-
-        let status = response.status();
-        let body = response
-            .json::<ApnsErrorResponse>()
-            .await
-            .map_err(|_| TokenEnvError::MalformedResponse)?;
-        if matches!(status.as_u16(), 400 | 404 | 410) {
-            return match body.reason.as_str() {
-                "DeviceTokenNotForTopic" => Ok(TokenEnvVerdict::Mismatch),
-                "BadDeviceToken" | "Unregistered" => Ok(TokenEnvVerdict::InvalidToken),
-                _ => Err(TokenEnvError::UnexpectedResponse(status)),
-            };
-        }
-        Err(TokenEnvError::UnexpectedResponse(status))
+    pub fn configured_env(&self) -> DeviceEnv {
+        self.configured_env
     }
 }
 
-impl TokenEnvValidator for ApnsTokenEnvValidator {
+impl TokenEnvValidator for ConfiguredEnvValidator {
     fn validate<'a>(
         &'a self,
-        apns_token: &'a str,
+        _apns_token: &'a str,
         env: DeviceEnv,
     ) -> Pin<Box<dyn Future<Output = Result<TokenEnvVerdict, TokenEnvError>> + Send + 'a>> {
-        Box::pin(self.validate_request(apns_token, env))
+        let verdict = if env == self.configured_env {
+            TokenEnvVerdict::Valid
+        } else {
+            TokenEnvVerdict::Mismatch
+        };
+        Box::pin(async move { Ok(verdict) })
     }
-}
-
-#[derive(Debug, Deserialize)]
-struct ApnsErrorResponse {
-    reason: String,
 }
 
 /// Test/dev-only validator. Production startup permits it only with the
@@ -247,11 +154,9 @@ where
     F: FnOnce() -> Fut,
     Fut: Future<Output = ()>,
 {
-    // This pre-read only chooses the path. In particular, reject an already
-    // known cross-user binding before any APNs network I/O.
     let existing: Option<Device> = sqlx::query_as(
         "SELECT device_id, user_id, apns_token, token_state, env,
-                last_registered_at, last_seen_seq
+                last_registered_at, last_seen_seq, binding_generation
          FROM devices WHERE device_id = ?",
     )
     .bind(body.device_id)
@@ -266,6 +171,22 @@ where
             "device_id is bound to a different user",
         ));
     }
+    if existing
+        .as_ref()
+        .is_some_and(|device| device.env != body.env)
+    {
+        return Err(ApiError::env_mismatch(
+            "device environment is immutable once registered",
+        ));
+    }
+    if existing.as_ref().is_some_and(|device| {
+        device.apns_token.as_deref() == Some(body.apns_token.as_str())
+            && device.token_state != TokenState::Active
+    }) {
+        return Err(ApiError::invalid_apns_token(
+            "APNs token is already stale or revoked",
+        ));
+    }
 
     let apparently_unchanged_active = matches!(
         existing.as_ref(),
@@ -278,11 +199,9 @@ where
     after_pre_read().await;
 
     if apparently_unchanged_active {
-        // Re-check the unchanged binding atomically. A reaper can transition
-        // the row to stale after the pre-read; the conditional UPDATE then
-        // affects zero rows and forces validation instead of resurrecting the
-        // stale token without an APNs probe. No network I/O is performed in
-        // this transaction.
+        // Re-check the unchanged binding atomically. This is a no-op update:
+        // it changes no state, while preventing a concurrent reaper from
+        // allowing an unchanged stale token to be reactivated.
         let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
         let fast_path = sqlx::query(
             "UPDATE devices SET last_seen_seq = last_seen_seq
@@ -308,11 +227,27 @@ where
             return Ok(Json(RegisterResponse { last_seen_seq }));
         }
         tx.rollback().await.map_err(ApiError::internal)?;
+
+        let current_state: Option<TokenState> = sqlx::query_scalar(
+            "SELECT token_state FROM devices
+             WHERE device_id = ? AND user_id = ? AND apns_token = ? AND env = ?",
+        )
+        .bind(body.device_id)
+        .bind(user.0)
+        .bind(&body.apns_token)
+        .bind(body.env)
+        .fetch_optional(&state.pool)
+        .await
+        .map_err(ApiError::internal)?;
+        if current_state.is_some_and(|state| state != TokenState::Active) {
+            return Err(ApiError::invalid_apns_token(
+                "APNs token is already stale or revoked",
+            ));
+        }
     }
 
-    // APNs validation is deliberately outside the transaction. A stale row,
-    // changed token, or new binding must be validated before the ownership-
-    // checked upsert below can reactivate or create it.
+    // This is a local configuration check only. It never contacts APNs and
+    // must complete before any transaction can create or update a row.
     match state
         .env_validator
         .validate(&body.apns_token, body.env)
@@ -322,7 +257,7 @@ where
         TokenEnvVerdict::Valid => {}
         TokenEnvVerdict::Mismatch => {
             return Err(ApiError::env_mismatch(
-                "apns_token does not belong to the claimed APNs environment",
+                "requested APNs environment is not configured on this server",
             ));
         }
         TokenEnvVerdict::InvalidToken => {
@@ -333,13 +268,6 @@ where
     }
 
     let mut tx = state.pool.begin().await.map_err(ApiError::internal)?;
-
-    // §11.1 ownership, folded into the upsert: the conflict update lands
-    // only when the existing row belongs to this user, so the check and the
-    // write cannot be split by a concurrent registration. The upsert is the
-    // transaction's first statement (no prior read holds a SHARED lock), so
-    // a contender waits on busy_timeout instead of hitting a lock-upgrade
-    // deadlock → SQLITE_BUSY.
     let result = sqlx::query(
         "INSERT INTO devices
            (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
@@ -347,7 +275,12 @@ where
          ON CONFLICT(device_id) DO UPDATE SET
            apns_token = excluded.apns_token,
            last_registered_at = excluded.last_registered_at,
-           token_state = 'active'
+           token_state = 'active',
+           binding_generation = CASE
+             WHEN devices.apns_token IS NOT excluded.apns_token
+             THEN devices.binding_generation + 1
+             ELSE devices.binding_generation
+           END
          WHERE devices.user_id = excluded.user_id",
     )
     .bind(body.device_id)
@@ -360,9 +293,6 @@ where
     .map_err(ApiError::internal)?;
 
     if result.rows_affected() == 0 {
-        // The statement was a no-op: a row with this device_id exists but
-        // the WHERE clause rejected the update, i.e. it belongs to a
-        // different user. Disambiguate (in the same tx) to return 403.
         let owner: Option<(Uuid,)> =
             sqlx::query_as("SELECT user_id FROM devices WHERE device_id = ?")
                 .bind(body.device_id)
@@ -373,8 +303,6 @@ where
             Some((owner,)) if owner != user.0 => Err(ApiError::forbidden(
                 "device_id is bound to a different user",
             )),
-            // Unreachable under SQLite's transaction isolation (the row the
-            // upsert conflicted with cannot vanish mid-tx) — fail safe.
             _ => Err(ApiError::internal(
                 "device upsert affected no rows but no conflicting owner exists",
             )),
@@ -506,7 +434,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reaper_transition_after_pre_read_forces_validation_before_reactivation() {
+    async fn reaper_transition_after_pre_read_rejects_unchanged_dead_token() {
         let dir = tempfile::tempdir().expect("tempdir");
         let url = format!("sqlite:{}", dir.path().join("test.db").display());
         let pool = crate::build_pool(&url).await.expect("build_pool");
@@ -544,7 +472,7 @@ mod tests {
         .expect("insert active device");
 
         let pool_for_hook = pool.clone();
-        let response = register_inner(
+        let result = register_inner(
             &state,
             AuthenticatedUser(user_id),
             RegisterRequest {
@@ -560,18 +488,17 @@ mod tests {
                     .expect("reaper transition");
             },
         )
-        .await
-        .expect("registration succeeds after validation");
+        .await;
 
-        assert_eq!(response.0.last_seen_seq, 9);
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(result.is_err(), "concurrent stale transition rejects token");
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         let (token_state, last_seen_seq): (String, i64) =
             sqlx::query_as("SELECT token_state, last_seen_seq FROM devices WHERE device_id = ?")
                 .bind(device_id)
                 .fetch_one(&pool)
                 .await
                 .expect("fetch device state");
-        assert_eq!(token_state, "active");
+        assert_eq!(token_state, "stale");
         assert_eq!(last_seen_seq, 9);
     }
 }

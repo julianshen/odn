@@ -47,6 +47,7 @@ pub struct Device {
     pub env: DeviceEnv,
     pub last_registered_at: OffsetDateTime,
     pub last_seen_seq: i64,
+    pub binding_generation: i64,
 }
 
 /// Input to [`insert_message_with_deliveries`]. `received_at` is NOT an
@@ -182,9 +183,9 @@ pub async fn upsert_device_binding(
     apns_token: &str,
     env: DeviceEnv,
 ) -> Result<i64, sqlx::Error> {
-    // Per the task spec the conflict path updates exactly apns_token,
-    // last_registered_at and token_state — user_id/env keep their values
-    // from first registration and last_seen_seq is never touched.
+    // The conflict path keeps user_id/env/last_seen_seq immutable. A token
+    // rotation advances binding_generation atomically; same-token
+    // re-registration preserves it.
     sqlx::query(
         "INSERT INTO devices
            (device_id, user_id, apns_token, token_state, env, last_registered_at, last_seen_seq)
@@ -192,7 +193,12 @@ pub async fn upsert_device_binding(
          ON CONFLICT(device_id) DO UPDATE SET
            apns_token = excluded.apns_token,
            last_registered_at = excluded.last_registered_at,
-           token_state = 'active'",
+           token_state = 'active',
+           binding_generation = CASE
+             WHEN devices.apns_token IS NOT excluded.apns_token
+             THEN devices.binding_generation + 1
+             ELSE devices.binding_generation
+           END",
     )
     .bind(device_id)
     .bind(user_id)
@@ -222,15 +228,20 @@ pub async fn upsert_device_binding(
 /// log the retirement exactly once. Read-modify-write race note: the single
 /// conditional UPDATE is atomic, so two concurrent 410s for the same device
 /// report the transition to exactly one caller.
-pub async fn mark_device_stale<'e, E>(executor: E, device_id: Uuid) -> Result<bool, sqlx::Error>
+pub async fn mark_device_stale<'e, E>(
+    executor: E,
+    device_id: Uuid,
+    binding_generation: i64,
+) -> Result<bool, sqlx::Error>
 where
     E: sqlx::Executor<'e, Database = Sqlite>,
 {
     let result = sqlx::query(
         "UPDATE devices SET token_state = 'stale'
-         WHERE device_id = ? AND token_state = 'active'",
+         WHERE device_id = ? AND binding_generation = ? AND token_state = 'active'",
     )
     .bind(device_id)
+    .bind(binding_generation)
     .execute(executor)
     .await?;
     Ok(result.rows_affected() > 0)

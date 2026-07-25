@@ -4,6 +4,7 @@
 //! `build_pool`, so tests are fully isolated.
 
 use imessage_server::{
+    apns::PushOutcome,
     build_pool,
     store::{self, DeviceEnv, NewMessage},
 };
@@ -357,7 +358,7 @@ async fn mark_device_stale_active_only_idempotent() {
 
     // active → stale: the transition is performed and reported.
     assert!(
-        store::mark_device_stale(&pool, device)
+        store::mark_device_stale(&pool, device, 0)
             .await
             .expect("mark stale"),
         "first call transitions active → stale"
@@ -371,7 +372,7 @@ async fn mark_device_stale_active_only_idempotent() {
 
     // Already stale → no-op, no transition reported (idempotent 410s).
     assert!(
-        !store::mark_device_stale(&pool, device)
+        !store::mark_device_stale(&pool, device, 0)
             .await
             .expect("mark stale again"),
         "second call is a no-op"
@@ -387,7 +388,7 @@ async fn mark_device_stale_active_only_idempotent() {
         .await
         .expect("revoke device");
     assert!(
-        !store::mark_device_stale(&pool, revoked)
+        !store::mark_device_stale(&pool, revoked, 0)
             .await
             .expect("mark revoked device"),
         "revoked devices are not transitioned"
@@ -398,4 +399,69 @@ async fn mark_device_stale_active_only_idempotent() {
         .await
         .expect("fetch token_state");
     assert_eq!(state, "revoked", "revoked state is preserved");
+}
+
+/// Regression: a delayed Unregistered outcome for the old token generation
+/// must not stale the replacement token; only the matching generation may do
+/// so.
+#[tokio::test]
+async fn stale_outcome_for_old_generation_cannot_retire_rotated_token() {
+    let (pool, _dir) = temp_pool().await;
+    let user = Uuid::new_v4();
+    insert_user(&pool, user, "alice@example.com").await;
+    let device = Uuid::new_v4();
+    register_device(&pool, user, device, "old-token").await;
+
+    let old_generation: i64 =
+        sqlx::query_scalar("SELECT binding_generation FROM devices WHERE device_id = ?")
+            .bind(device)
+            .fetch_one(&pool)
+            .await
+            .expect("read old generation");
+    assert_eq!(old_generation, 0);
+    let old_outcome = PushOutcome::Unregistered {
+        generation: old_generation,
+    };
+
+    let mut tx = pool.begin().await.expect("begin rotation");
+    store::upsert_device_binding(&mut tx, user, device, "new-token", DeviceEnv::Sandbox)
+        .await
+        .expect("rotate token");
+    tx.commit().await.expect("commit rotation");
+
+    let (new_generation, token_state): (i64, String) =
+        sqlx::query_as("SELECT binding_generation, token_state FROM devices WHERE device_id = ?")
+            .bind(device)
+            .fetch_one(&pool)
+            .await
+            .expect("read replacement binding");
+    assert_eq!(new_generation, old_generation + 1);
+    assert_eq!(token_state, "active");
+
+    let PushOutcome::Unregistered { generation } = old_outcome else {
+        panic!("expected held Unregistered outcome");
+    };
+    assert!(
+        !store::mark_device_stale(&pool, device, generation)
+            .await
+            .expect("apply delayed old outcome")
+    );
+    let state: String = sqlx::query_scalar("SELECT token_state FROM devices WHERE device_id = ?")
+        .bind(device)
+        .fetch_one(&pool)
+        .await
+        .expect("read state after delayed outcome");
+    assert_eq!(state, "active", "replacement token remains active");
+
+    assert!(
+        store::mark_device_stale(&pool, device, new_generation)
+            .await
+            .expect("apply matching outcome")
+    );
+    let state: String = sqlx::query_scalar("SELECT token_state FROM devices WHERE device_id = ?")
+        .bind(device)
+        .fetch_one(&pool)
+        .await
+        .expect("read state after matching outcome");
+    assert_eq!(state, "stale");
 }

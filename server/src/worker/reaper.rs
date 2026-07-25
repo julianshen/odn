@@ -92,8 +92,8 @@ impl RetryPolicy {
 /// Returns the FINAL outcome:
 ///
 /// * [`PushOutcome::Delivered`] — some attempt succeeded (possibly a retry);
-/// * [`PushOutcome::Unregistered`] — returned immediately: a dead token is
-///   terminal, never retried (§5.3);
+/// * [`PushOutcome::Unregistered { .. }`] — returned immediately: a dead
+///   token is terminal, never retried (§5.3);
 /// * [`PushOutcome::TemporaryFailure`] — every attempt failed transiently;
 ///   the caller records `apns_status='failed'` and retains the row.
 ///
@@ -132,8 +132,12 @@ where
 /// `stale` via [`store::mark_device_stale`]. Future fan-out stops pushing
 /// to it (the send path pushes only `active` devices); nothing is deleted —
 /// the `deliveries` rows wait for catch-up sync after re-registration.
-pub async fn reap_unregistered(pool: &SqlitePool, device_id: Uuid) -> Result<(), sqlx::Error> {
-    let transitioned = store::mark_device_stale(pool, device_id).await?;
+pub async fn reap_unregistered(
+    pool: &SqlitePool,
+    device_id: Uuid,
+    binding_generation: i64,
+) -> Result<(), sqlx::Error> {
+    let transitioned = store::mark_device_stale(pool, device_id, binding_generation).await?;
     if transitioned {
         tracing::info!(
             %device_id,
@@ -191,12 +195,12 @@ mod tests {
         let outcome = send_with_retries(
             || async {
                 calls.fetch_add(1, Ordering::SeqCst);
-                PushOutcome::Unregistered
+                PushOutcome::Unregistered { generation: 0 }
             },
             &RetryPolicy::without_delays(5),
         )
         .await;
-        assert_eq!(outcome, PushOutcome::Unregistered);
+        assert_eq!(outcome, PushOutcome::Unregistered { generation: 0 });
         assert_eq!(
             calls.load(Ordering::SeqCst),
             1,
@@ -265,7 +269,7 @@ mod tests {
         .await
         .expect("insert device");
 
-        reap_unregistered(&pool, device).await.expect("reap");
+        reap_unregistered(&pool, device, 0).await.expect("reap");
         let state: String =
             sqlx::query_scalar("SELECT token_state FROM devices WHERE device_id = ?")
                 .bind(device)
@@ -273,7 +277,7 @@ mod tests {
                 .await
                 .expect("fetch state");
         assert_eq!(state, "stale");
-        reap_unregistered(&pool, device)
+        reap_unregistered(&pool, device, 0)
             .await
             .expect("reap again is a no-op");
     }

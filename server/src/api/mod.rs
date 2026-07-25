@@ -177,13 +177,13 @@ impl ApiError {
         }
     }
 
-    /// `503 {error:"service_unavailable"}` — APNs token validation could
+    /// `503 {error:"service_unavailable"}` — environment validation could
     /// not be completed; registration is not persisted.
     pub fn service_unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
             error: "service_unavailable",
-            detail: "APNs token validation unavailable".to_owned(),
+            detail: "APNs environment validation unavailable".to_owned(),
         }
     }
 
