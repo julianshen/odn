@@ -13,6 +13,8 @@ target/
 *.xcuserstate
 xcuserdata/
 DerivedData/
+.build/
+.swiftpm/
 
 # Secrets (never commit — SPEC.md Boundaries)
 .env

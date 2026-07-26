@@ -1,0 +1,52 @@
+name: MessageReplica
+options:
+  bundleIdPrefix: com.example
+  deploymentTarget:
+    iOS: "17.0"
+  groupSortPosition: top
+packages:
+  MessageClientCore:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    DEVELOPMENT_TEAM: ""
+    CODE_SIGN_STYLE: Automatic
+targets:
+  MessageReplica:
+    type: application
+    platform: iOS
+    sources:
+      - App
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.MessageReplica
+        INFOPLIST_FILE: App/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/MessageReplica.entitlements
+    dependencies:
+      - package: MessageClientCore
+      - target: MessageNotificationService
+        embed: true
+    scheme:
+      testTargets:
+        - MessageClientCoreTests
+  MessageNotificationService:
+    type: app-extension
+    platform: iOS
+    sources:
+      - NotificationService
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.example.MessageReplica.NotificationService
+        INFOPLIST_FILE: NotificationService/Info.plist
+        CODE_SIGN_ENTITLEMENTS: NotificationService/NotificationService.entitlements
+        SKIP_INSTALL: YES
+    dependencies:
+      - package: MessageClientCore
+  MessageClientCoreTests:
+    type: bundle.unit-test
+    platform: iOS
+    sources:
+      - Tests/MessageClientCoreTests
+    dependencies:
+      - package: MessageClientCore
